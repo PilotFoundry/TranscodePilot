@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AppSettings,
   ConversionGroup,
   GroupOptions,
   HistoryRecord,
@@ -21,6 +22,8 @@ import type {
 export const api = {
   getSystemInfo: () => invoke<SystemInfo>("get_system_info"),
   setMaxConcurrency: (value: number) => invoke<number>("set_max_concurrency", { value }),
+  getSettings: () => invoke<AppSettings>("get_settings"),
+  saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
 
   listPresets: () => invoke<Preset[]>("list_presets"),
   upsertCustomPreset: (preset: Preset) => invoke<Preset[]>("upsert_custom_preset", { preset }),
@@ -51,6 +54,9 @@ export const api = {
   clearFinished: () => invoke<ConversionGroup[]>("clear_finished"),
 
   startQueue: (groupId?: string) => invoke<void>("start_queue", { groupId: groupId ?? null }),
+  reconvertItem: (groupId: string, itemId: string) =>
+    invoke<ConversionGroup[]>("reconvert_item", { groupId, itemId }),
+  reconvertGroup: (groupId: string) => invoke<ConversionGroup[]>("reconvert_group", { groupId }),
   cancelItem: (itemId: string) => invoke<boolean>("cancel_item", { itemId }),
   cancelAll: () => invoke<void>("cancel_all"),
   hasActiveJobs: () => invoke<boolean>("has_active_jobs"),
@@ -80,8 +86,8 @@ export const api = {
       quality: quality ?? "medium",
     }),
   readMetadata: (path: string) => invoke<MediaMetadata>("tool_read_metadata", { path }),
-  writeMetadata: (path: string, update: MetadataUpdate) =>
-    invoke<MediaMetadata>("tool_write_metadata", { path, update }),
+  writeMetadata: (path: string, update: MetadataUpdate, inPlace = false) =>
+    invoke<MediaMetadata>("tool_write_metadata", { path, update, inPlace }),
 
   // Native dialogs
   pickFiles: async (multiple = true, filters?: { name: string; extensions: string[] }[]) => {

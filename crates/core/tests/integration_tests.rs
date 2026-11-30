@@ -933,3 +933,181 @@ fn unit_p0_protocol_whitelist_timeout_cancellation_and_stale_cleanup() {
     assert!(removed >= 1);
     assert!(!marker.exists());
 }
+
+fn inject_exif_orientation_6(jpeg_bytes: &[u8]) -> Vec<u8> {
+    assert!(jpeg_bytes.len() > 2 && jpeg_bytes[0] == 0xFF && jpeg_bytes[1] == 0xD8);
+    // Minimal Big-Endian EXIF APP1 segment setting IFD0 Orientation (0x0112) = 6 (90° CW)
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(b"Exif\0\0");
+    payload.extend_from_slice(b"MM"); // Big-endian TIFF
+    payload.extend_from_slice(&42u16.to_be_bytes());
+    payload.extend_from_slice(&8u32.to_be_bytes()); // IFD0 offset = 8
+    payload.extend_from_slice(&1u16.to_be_bytes()); // 1 entry
+    payload.extend_from_slice(&0x0112u16.to_be_bytes()); // Tag: Orientation
+    payload.extend_from_slice(&3u16.to_be_bytes()); // Type: SHORT
+    payload.extend_from_slice(&1u32.to_be_bytes()); // Count: 1
+    payload.extend_from_slice(&6u16.to_be_bytes()); // Value: 6 (Rotate 90 CW)
+    payload.extend_from_slice(&0u16.to_be_bytes()); // Padding
+    payload.extend_from_slice(&0u32.to_be_bytes()); // Next IFD offset = 0
+
+    let seg_len = (payload.len() + 2) as u16;
+    let mut out = Vec::with_capacity(jpeg_bytes.len() + payload.len() + 4);
+    out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&jpeg_bytes[2..]);
+    out
+}
+
+#[test]
+fn unit_p1_exif_orientation_and_80mp_memory_guard() {
+    let tools = ToolPaths::discover(None, None).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let cancel = CancellationToken::new();
+
+    // 1. Create an 80x40 landscape JPEG, tag it with EXIF Orientation 6 (90° CW),
+    //    and verify convert_image auto-rotates it upright to 40x80.
+    let raw_jpg = tmp.path().join("raw.jpg");
+    let img = image::RgbImage::from_fn(80, 40, |x, y| image::Rgb([(x * 3) as u8, (y * 5) as u8, 120]));
+    img.save(&raw_jpg).unwrap();
+    let exif_jpg = tmp.path().join("rotated.jpg");
+    let with_exif = inject_exif_orientation_6(&std::fs::read(&raw_jpg).unwrap());
+    std::fs::write(&exif_jpg, with_exif).unwrap();
+
+    let out_png = tmp.path().join("upright.png");
+    convert_image(
+        &tools,
+        &exif_jpg,
+        &out_png,
+        "png",
+        &GroupOptions::default(),
+        &ItemOverrides::default(),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(image::image_dimensions(&out_png).unwrap(), (40, 80));
+
+    // 2. Minimal forged PNG declaring 10000x9000 (90 MP > 80 MP limit) must be rejected before pixel allocation.
+    let push_png_chunk = |buf: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+        buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        buf.extend_from_slice(tag);
+        buf.extend_from_slice(data);
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in tag.iter().chain(data.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        buf.extend_from_slice(&(!crc).to_be_bytes());
+    };
+    let mut huge_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&9_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_png_chunk(&mut huge_png, b"IHDR", &ihdr);
+    push_png_chunk(&mut huge_png, b"IDAT", &[]);
+    push_png_chunk(&mut huge_png, b"IEND", &[]);
+    let huge_path = tmp.path().join("huge.png");
+    std::fs::write(&huge_path, huge_png).unwrap();
+
+    let err = convert_image(
+        &tools,
+        &huge_path,
+        &tmp.path().join("huge_out.jpg"),
+        "jpeg",
+        &GroupOptions::default(),
+        &ItemOverrides::default(),
+        &cancel,
+    )
+    .expect_err("90 MP raster input must be rejected");
+    assert!(
+        err.to_string().contains("80 megapixel"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_p1_reconvert_settings_safe_metadata_and_quoted_args() {
+    use transcodepilot_core::{split_shell_args, AppSettings};
+
+    // 1. Shell-quoted custom FFmpeg arg parser
+    let parsed = split_shell_args(r#"-vf "drawtext=text='hello world':x=10" -c:v libx264"#).unwrap();
+    assert_eq!(
+        parsed,
+        vec!["-vf", "drawtext=text='hello world':x=10", "-c:v", "libx264"]
+    );
+    assert!(split_shell_args(r#"-vf "unterminated"#).is_err());
+
+    // 2. AppSettings TOML persistence round-trip
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("settings.toml");
+    let cfg = AppSettings {
+        max_concurrency: 6,
+        default_output_dir: Some(tmp.path().to_path_buf()),
+        ffmpeg_path: None,
+        ffprobe_path: None,
+        rsvg_convert_path: None,
+    };
+    cfg.save(Some(&cfg_path)).unwrap();
+    let loaded = AppSettings::load(Some(&cfg_path)).unwrap();
+    assert_eq!(loaded, cfg);
+
+    // 3. Metadata safe-copy default vs explicit in-place overwrite
+    let tools = ToolPaths::discover(None, None).unwrap();
+    let audio = make_test_audio(&tools, tmp.path(), "orig.mp3", 1.0);
+    let orig_bytes = std::fs::read(&audio).unwrap();
+
+    let copy_meta = media_tools::write_metadata(
+        &tools,
+        &audio,
+        &media_tools::MetadataUpdate {
+            title: Some("Copy Title".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(copy_meta.path, audio, "default metadata edit must save a copy");
+    assert_eq!(copy_meta.title.as_deref(), Some("Copy Title"));
+    assert_eq!(std::fs::read(&audio).unwrap(), orig_bytes, "source file must remain untouched");
+
+    let inplace_meta = media_tools::write_metadata_with_mode(
+        &tools,
+        &audio,
+        &media_tools::MetadataUpdate {
+            title: Some("InPlace Title".into()),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(inplace_meta.path, audio);
+    assert_eq!(inplace_meta.title.as_deref(), Some("InPlace Title"));
+
+    // 4. Per-item & per-group reconvert produces non-overwriting -1 output
+    let hw = probe_capabilities(&tools);
+    let reg = PresetRegistry::load(Some(tmp.path().join("cp.toml"))).unwrap();
+    let mgr = ConversionQueueManager::new(
+        tools,
+        hw,
+        reg,
+        HistoryStore::new(Some(tmp.path().join("h.jsonl"))),
+        4,
+    );
+    let pic = make_test_image(tmp.path(), "pic.png", 64, 64, [90, 140, 210]);
+    let groups = mgr.add_files(&[pic], None, true).await.unwrap();
+    let gid = groups[0].id.clone();
+    let iid = groups[0].items[0].id.clone();
+    mgr.update_group(&gid, None, Some("img-jpeg".into()), None).await.unwrap();
+
+    let run1 = mgr.run_queue(Some(&gid)).await.unwrap();
+    let out1 = run1[0].items[0].output_paths[0].clone();
+    assert_eq!(out1.file_name().unwrap(), "pic.jpg");
+
+    mgr.reset_item(&gid, &iid).await.unwrap();
+    let run2 = mgr.run_queue(Some(&gid)).await.unwrap();
+    let out2 = run2[0].items[0].output_paths[0].clone();
+    assert_eq!(out2.file_name().unwrap(), "pic-1.jpg");
+    assert!(out1.is_file() && out2.is_file());
+}

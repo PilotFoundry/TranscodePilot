@@ -45,6 +45,14 @@ export interface SystemInfo {
   startup_error: string | null;
 }
 
+export interface AppSettings {
+  max_concurrency: number;
+  default_output_dir: string | null;
+  ffmpeg_path: string | null;
+  ffprobe_path: string | null;
+  rsvg_convert_path: string | null;
+}
+
 export interface TrackInfo {
   index: number;
   stream_type: string;
@@ -206,6 +214,7 @@ export interface HistoryRecord {
   used_hw_accel: boolean;
   success: boolean;
   error: string | null;
+  outputs_exist?: boolean;
 }
 
 export interface MediaMetadata {

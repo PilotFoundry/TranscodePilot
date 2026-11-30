@@ -54,6 +54,14 @@ impl ToolPaths {
         ffmpeg_override: Option<&Path>,
         ffprobe_override: Option<&Path>,
     ) -> Result<Self> {
+        Self::discover_with_overrides(ffmpeg_override, ffprobe_override, None)
+    }
+
+    pub fn discover_with_overrides(
+        ffmpeg_override: Option<&Path>,
+        ffprobe_override: Option<&Path>,
+        rsvg_override: Option<&Path>,
+    ) -> Result<Self> {
         let ffmpeg = find_binary("ffmpeg", ffmpeg_override).ok_or_else(|| {
             CoreError::ToolNotFound(
                 "ffmpeg (install via `brew install ffmpeg` or set path in Settings)".into(),
@@ -74,7 +82,7 @@ impl ToolPaths {
         Ok(Self {
             ffmpeg,
             ffprobe,
-            rsvg_convert: find_binary("rsvg-convert", None),
+            rsvg_convert: find_binary("rsvg-convert", rsvg_override),
             sips: find_binary("sips", None),
             pdftoppm: find_binary("pdftoppm", None),
         })

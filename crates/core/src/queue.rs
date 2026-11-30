@@ -44,6 +44,7 @@ pub struct ConversionQueueManager {
     groups: Arc<RwLock<Vec<ConversionGroup>>>,
     history: Arc<HistoryStore>,
     max_concurrency: Arc<RwLock<usize>>,
+    default_output_dir: Arc<RwLock<Option<PathBuf>>>,
     active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
     active_jobs: Arc<AtomicUsize>,
     idle_notify: Arc<Notify>,
@@ -66,11 +67,20 @@ impl ConversionQueueManager {
             groups: Arc::new(RwLock::new(Vec::new())),
             history: Arc::new(history),
             max_concurrency: Arc::new(RwLock::new(max_concurrency.clamp(1, 16))),
+            default_output_dir: Arc::new(RwLock::new(None)),
             active_tokens: Arc::new(Mutex::new(HashMap::new())),
             active_jobs: Arc::new(AtomicUsize::new(0)),
             idle_notify: Arc::new(Notify::new()),
             events_tx,
         }
+    }
+
+    pub async fn set_default_output_dir(&self, dir: Option<PathBuf>) {
+        *self.default_output_dir.write().await = dir;
+    }
+
+    pub async fn default_output_dir(&self) -> Option<PathBuf> {
+        self.default_output_dir.read().await.clone()
     }
 
     pub fn tools(&self) -> &ToolPaths {
@@ -137,6 +147,15 @@ impl ConversionQueueManager {
             probed.push(info);
         }
 
+        let default_dest = match self.default_output_dir.read().await.clone() {
+            Some(dir) => OutputDestination::Directory(dir),
+            None => OutputDestination::SameAsSource,
+        };
+        let default_opts = GroupOptions {
+            destination: default_dest,
+            ..Default::default()
+        };
+
         let mut groups = self.groups.write().await;
 
         if let Some(gid) = target_group_id {
@@ -157,7 +176,7 @@ impl ConversionQueueManager {
                 name: format!("{} Group", kind.default_group_title()),
                 kind,
                 preset_id: kind.default_preset_id().into(),
-                options: GroupOptions::default(),
+                options: default_opts,
                 items,
             });
             return Ok(groups.clone());
@@ -173,7 +192,7 @@ impl ConversionQueueManager {
                     name: kind.default_group_title().into(),
                     kind,
                     preset_id: kind.default_preset_id().into(),
-                    options: GroupOptions::default(),
+                    options: default_opts.clone(),
                     items: vec![new_queue_item(info)],
                 });
             }
@@ -263,6 +282,48 @@ impl ConversionQueueManager {
         }
         groups.retain(|g| !g.items.is_empty());
         groups.clone()
+    }
+
+    /// Reset a single completed/failed/cancelled item back to Pending so it can be reconverted or retried.
+    pub async fn reset_item(&self, group_id: &str, item_id: &str) -> Result<Vec<ConversionGroup>> {
+        let mut groups = self.groups.write().await;
+        let g = groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+            .ok_or_else(|| CoreError::InvalidConfig(format!("group not found: {group_id}")))?;
+        let item = g
+            .items
+            .iter_mut()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| CoreError::InvalidConfig(format!("item not found: {item_id}")))?;
+        if item.status == JobStatus::Running {
+            return Err(CoreError::InvalidConfig("item is currently running".into()));
+        }
+        item.status = JobStatus::Pending;
+        item.progress = 0.0;
+        item.speed = None;
+        item.eta_secs = None;
+        item.error = None;
+        Ok(groups.clone())
+    }
+
+    /// Reset every non-running item in a group back to Pending for group reconversion.
+    pub async fn reset_group(&self, group_id: &str) -> Result<Vec<ConversionGroup>> {
+        let mut groups = self.groups.write().await;
+        let g = groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+            .ok_or_else(|| CoreError::InvalidConfig(format!("group not found: {group_id}")))?;
+        for item in &mut g.items {
+            if item.status != JobStatus::Running {
+                item.status = JobStatus::Pending;
+                item.progress = 0.0;
+                item.speed = None;
+                item.eta_secs = None;
+                item.error = None;
+            }
+        }
+        Ok(groups.clone())
     }
 
     pub async fn cancel_item(&self, item_id: &str) -> bool {

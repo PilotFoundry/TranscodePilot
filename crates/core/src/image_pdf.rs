@@ -5,12 +5,47 @@ use crate::preset::QualityTier;
 use crate::publish::OutputReservation;
 use crate::runner::{run_command_bounded, FFMPEG_INPUT_HARDENING, TIMEOUT_ENCODE};
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
+use image::metadata::Orientation;
+use image::{DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader, Rgba, RgbaImage};
 use lopdf::{dictionary, Document, Object, ObjectId, Stream};
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
+
+/// Maximum decoded input raster pixel budget (80 MP) before rejecting to prevent OOM.
+pub const MAX_INPUT_PIXELS: u64 = 80_000_000;
+/// Maximum output raster pixel budget (40 MP) and single-axis bound (16,384 px).
+pub const MAX_OUTPUT_PIXELS: u64 = 40_000_000;
+pub const MAX_OUTPUT_DIMENSION: u32 = 16_384;
+
+fn validate_input_dimensions(w: u32, h: u32) -> Result<()> {
+    if w == 0 || h == 0 {
+        return Err(CoreError::Image("image has zero width or height".into()));
+    }
+    if (w as u64).saturating_mul(h as u64) > MAX_INPUT_PIXELS {
+        return Err(CoreError::Image(format!(
+            "image dimensions {w}x{h} exceed the 80 megapixel input limit"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_output_dimensions(img: &DynamicImage) -> Result<()> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err(CoreError::Image("output image has zero width or height".into()));
+    }
+    if w > MAX_OUTPUT_DIMENSION
+        || h > MAX_OUTPUT_DIMENSION
+        || (w as u64).saturating_mul(h as u64) > MAX_OUTPUT_PIXELS
+    {
+        return Err(CoreError::Image(format!(
+            "output image {w}x{h} exceeds the 40 megapixel or 16,384 px limit"
+        )));
+    }
+    Ok(())
+}
 
 fn check_cancel(cancel: &CancellationToken) -> Result<()> {
     if cancel.is_cancelled() {
@@ -43,8 +78,8 @@ fn is_svg_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
 }
 
-/// Load any supported image (SVG via safety-validated `rsvg-convert`, raster via `image` crate,
-/// with hardened ffmpeg/sips fallback for HEIC/AVIF).
+/// Load any supported image (SVG via safety-validated `rsvg-convert`, raster via `image` crate
+/// with EXIF orientation auto-apply and 80 MP guard, plus hardened ffmpeg/sips fallback for HEIC/AVIF).
 pub fn load_image(
     tools: &ToolPaths,
     path: &Path,
@@ -55,9 +90,27 @@ pub fn load_image(
     if is_svg_path(path) {
         return crate::svg::render_svg_to_image(tools, path, opts.max_width, opts.svg_scale, cancel);
     }
-    if let Ok(img) = image::open(path) {
-        check_cancel(cancel)?;
-        return Ok(img);
+    if let Ok(reader) = ImageReader::open(path) {
+        if let Ok(guessed) = reader.with_guessed_format() {
+            if let Ok((w, h)) = guessed.into_dimensions() {
+                validate_input_dimensions(w, h)?;
+            }
+        }
+    }
+    if let Ok(reader) = ImageReader::open(path) {
+        if let Ok(guessed) = reader.with_guessed_format() {
+            if let Ok(mut decoder) = guessed.into_decoder() {
+                let (w, h) = decoder.dimensions();
+                validate_input_dimensions(w, h)?;
+                check_cancel(cancel)?;
+                let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+                let mut img = DynamicImage::from_decoder(decoder)
+                    .map_err(|e| CoreError::Image(e.to_string()))?;
+                img.apply_orientation(orientation);
+                check_cancel(cancel)?;
+                return Ok(img);
+            }
+        }
     }
     // Decode HEIC/AVIF via hardened ffmpeg into PNG in memory.
     let mut ff_args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
@@ -75,8 +128,11 @@ pub fn load_image(
     ]);
     let out = run_command_bounded(&tools.ffmpeg, &ff_args, TIMEOUT_ENCODE, Some(cancel))?;
     if out.status.success() && !out.stdout.is_empty() {
-        return image::load_from_memory_with_format(&out.stdout, ImageFormat::Png)
-            .map_err(|e| CoreError::Image(e.to_string()));
+        let img = image::load_from_memory_with_format(&out.stdout, ImageFormat::Png)
+            .map_err(|e| CoreError::Image(e.to_string()))?;
+        let (w, h) = img.dimensions();
+        validate_input_dimensions(w, h)?;
+        return Ok(img);
     }
     // macOS sips fallback for HEIC decode if ffmpeg couldn't decode
     if let Some(sips) = &tools.sips {
@@ -91,7 +147,12 @@ pub fn load_image(
         ];
         let out = run_command_bounded(sips, &sips_args, TIMEOUT_ENCODE, Some(cancel));
         let res = match out {
-            Ok(o) if o.status.success() => image::open(&tmp).map_err(|e| CoreError::Image(e.to_string())),
+            Ok(o) if o.status.success() => {
+                let img = image::open(&tmp).map_err(|e| CoreError::Image(e.to_string()))?;
+                let (w, h) = img.dimensions();
+                validate_input_dimensions(w, h)?;
+                Ok(img)
+            }
             Err(e) => Err(e),
             _ => Err(CoreError::Image(format!("failed to decode image: {}", path.display()))),
         };
@@ -174,6 +235,7 @@ pub fn convert_image(
     check_cancel(cancel)?;
     let skip_resize = from_svg && opts.max_height.is_none();
     let img = apply_image_transforms(img, opts, overrides.crop, skip_resize);
+    validate_output_dimensions(&img)?;
     check_cancel(cancel)?;
     let q = quality_to_percent(opts.quality);
 
@@ -516,6 +578,7 @@ pub fn images_to_pdf(
         let from_svg = is_svg_path(path);
         let img = load_image(tools, path, opts, cancel)?;
         let img = apply_image_transforms(img, opts, None, from_svg && opts.max_height.is_none());
+        validate_output_dimensions(&img)?;
         let rgb = flatten_white_background(&img);
         let (w, h) = rgb.dimensions();
 

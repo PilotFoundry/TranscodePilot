@@ -534,8 +534,45 @@ pub fn read_metadata(tools: &ToolPaths, path: &Path) -> Result<MediaMetadata> {
     })
 }
 
-/// 6b. Write metadata tags using `lofty` (with hardened `ffmpeg -c copy` fallback).
+/// 6b. Write metadata tags safely to a non-overwriting copy (`*_tagged.<ext>`) by default.
 pub fn write_metadata(
+    tools: &ToolPaths,
+    path: &Path,
+    update: &MetadataUpdate,
+) -> Result<MediaMetadata> {
+    write_metadata_with_mode(tools, path, update, false)
+}
+
+/// 6c. Write metadata tags either to a new non-overwriting copy (`in_place = false`, default)
+/// or directly onto `path` (`in_place = true`, explicit opt-in).
+pub fn write_metadata_with_mode(
+    tools: &ToolPaths,
+    path: &Path,
+    update: &MetadataUpdate,
+    in_place: bool,
+) -> Result<MediaMetadata> {
+    if !in_place {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp3");
+        let reservation = OutputReservation::reserve(
+            path,
+            ext,
+            &OutputDestination::SameAsSource,
+            false,
+            Some("tagged"),
+        )?;
+        let temp_target = reservation.temp_path().to_path_buf();
+        std::fs::copy(path, &temp_target)?;
+        write_metadata_in_place(tools, &temp_target, update)?;
+        let final_path = reservation.commit()?;
+        return read_metadata(tools, &final_path);
+    }
+    write_metadata_in_place(tools, path, update)
+}
+
+fn write_metadata_in_place(
     tools: &ToolPaths,
     path: &Path,
     update: &MetadataUpdate,

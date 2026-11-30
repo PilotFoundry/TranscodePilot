@@ -3,17 +3,26 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{Emitter, State};
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use transcodepilot_core::{
-    cleanup_stale_temp_files, probe_capabilities, probe_media, tools as media_tools,
+    cleanup_stale_temp_files, probe_capabilities, probe_media, tools as media_tools, AppSettings,
     ConversionGroup, ConversionQueueManager, GroupOptions, HistoryRecord, HistoryStore,
     HwCapabilities, ItemOverrides, MediaInfo, OutputDestination, Preset, PresetRegistry,
-    QualityTier, QueueItem, ToolPaths, DEFAULT_MAX_CONCURRENCY,
+    QualityTier, QueueItem, ToolPaths,
 };
 
 struct AppState {
     queue: Arc<ConversionQueueManager>,
+    settings: RwLock<AppSettings>,
     startup_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HistoryItemView {
+    #[serde(flatten)]
+    record: HistoryRecord,
+    outputs_exist: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,7 +54,48 @@ async fn get_system_info(state: State<'_, AppState>) -> Result<SystemInfo, Strin
 #[tauri::command]
 async fn set_max_concurrency(state: State<'_, AppState>, value: usize) -> Result<usize, String> {
     state.queue.set_max_concurrency(value).await;
-    Ok(state.queue.max_concurrency().await)
+    let clamped = state.queue.max_concurrency().await;
+    let mut cfg = state.settings.write().await;
+    cfg.max_concurrency = clamped;
+    let _ = cfg.save(None);
+    Ok(clamped)
+}
+
+#[tauri::command]
+async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    Ok(state.settings.read().await.clone())
+}
+
+#[tauri::command]
+async fn save_settings(
+    state: State<'_, AppState>,
+    mut settings: AppSettings,
+) -> Result<AppSettings, String> {
+    settings.max_concurrency = settings.max_concurrency.clamp(1, 16);
+    for (label, opt) in [
+        ("ffmpeg", &settings.ffmpeg_path),
+        ("ffprobe", &settings.ffprobe_path),
+        ("rsvg-convert", &settings.rsvg_convert_path),
+    ] {
+        if let Some(p) = opt {
+            if !p.is_file() {
+                return Err(format!("{label} binary not found at {}", p.display()));
+            }
+        }
+    }
+    if let Some(dir) = &settings.default_output_dir {
+        if !dir.is_dir() {
+            return Err(format!("output directory not found: {}", dir.display()));
+        }
+    }
+    settings.save(None).map_err(err_str)?;
+    state.queue.set_max_concurrency(settings.max_concurrency).await;
+    state
+        .queue
+        .set_default_output_dir(settings.default_output_dir.clone())
+        .await;
+    *state.settings.write().await = settings.clone();
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -173,6 +223,47 @@ async fn start_queue(
 }
 
 #[tauri::command]
+async fn reconvert_item(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    item_id: String,
+) -> Result<Vec<ConversionGroup>, String> {
+    let groups = state
+        .queue
+        .reset_item(&group_id, &item_id)
+        .await
+        .map_err(err_str)?;
+    let _ = app.emit("queue-updated", &groups);
+    let q = state.queue.clone();
+    let gid = group_id.clone();
+    tokio::spawn(async move {
+        let _ = q.run_queue(Some(&gid)).await;
+        let next = q.list_groups().await;
+        let _ = app.emit("queue-updated", next);
+    });
+    Ok(groups)
+}
+
+#[tauri::command]
+async fn reconvert_group(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<Vec<ConversionGroup>, String> {
+    let groups = state.queue.reset_group(&group_id).await.map_err(err_str)?;
+    let _ = app.emit("queue-updated", &groups);
+    let q = state.queue.clone();
+    let gid = group_id.clone();
+    tokio::spawn(async move {
+        let _ = q.run_queue(Some(&gid)).await;
+        let next = q.list_groups().await;
+        let _ = app.emit("queue-updated", next);
+    });
+    Ok(groups)
+}
+
+#[tauri::command]
 async fn cancel_item(state: State<'_, AppState>, item_id: String) -> Result<bool, String> {
     Ok(state.queue.cancel_item(&item_id).await)
 }
@@ -201,12 +292,23 @@ async fn cancel_and_close(
 async fn list_history(
     state: State<'_, AppState>,
     limit: Option<usize>,
-) -> Result<Vec<HistoryRecord>, String> {
-    state
+) -> Result<Vec<HistoryItemView>, String> {
+    let records = state
         .queue
         .history()
         .list(limit.unwrap_or(100))
-        .map_err(err_str)
+        .map_err(err_str)?;
+    Ok(records
+        .into_iter()
+        .map(|record| {
+            let outputs_exist =
+                !record.outputs.is_empty() && record.outputs.iter().any(|p| p.exists());
+            HistoryItemView {
+                record,
+                outputs_exist,
+            }
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -376,19 +478,28 @@ async fn tool_write_metadata(
     state: State<'_, AppState>,
     path: PathBuf,
     update: media_tools::MetadataUpdate,
+    in_place: Option<bool>,
 ) -> Result<media_tools::MediaMetadata, String> {
     let tools = state.queue.tools().clone();
-    tokio::task::spawn_blocking(move || media_tools::write_metadata(&tools, &path, &update))
-        .await
-        .map_err(err_str)?
-        .map_err(err_str)
+    let overwrite_original = in_place.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        media_tools::write_metadata_with_mode(&tools, &path, &update, overwrite_original)
+    })
+    .await
+    .map_err(err_str)?
+    .map_err(err_str)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = cleanup_stale_temp_files(Duration::from_secs(24 * 3600));
+    let settings = AppSettings::load(None).unwrap_or_default();
 
-    let (tools, hw, startup_error) = match ToolPaths::discover(None, None) {
+    let (tools, hw, startup_error) = match ToolPaths::discover_with_overrides(
+        settings.ffmpeg_path.as_deref(),
+        settings.ffprobe_path.as_deref(),
+        settings.rsvg_convert_path.as_deref(),
+    ) {
         Ok(t) => {
             let caps = probe_capabilities(&t);
             (t, caps, None)
@@ -413,8 +524,11 @@ pub fn run() {
         hw,
         registry,
         history,
-        DEFAULT_MAX_CONCURRENCY,
+        settings.max_concurrency,
     ));
+    if let Some(dir) = settings.default_output_dir.clone() {
+        tauri::async_runtime::block_on(queue.set_default_output_dir(Some(dir)));
+    }
 
     let q_for_events = queue.clone();
     let q_for_close = queue.clone();
@@ -425,6 +539,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
             queue,
+            settings: RwLock::new(settings),
             startup_error,
         })
         .on_window_event(move |window, event| {
@@ -449,6 +564,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_system_info,
             set_max_concurrency,
+            get_settings,
+            save_settings,
             list_presets,
             upsert_custom_preset,
             delete_custom_preset,
@@ -460,6 +577,8 @@ pub fn run() {
             remove_group,
             clear_finished,
             start_queue,
+            reconvert_item,
+            reconvert_group,
             cancel_item,
             cancel_all,
             has_active_jobs,

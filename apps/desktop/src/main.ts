@@ -2,6 +2,7 @@ import "./styles.css";
 import { api } from "./api";
 import { detectLocale, dict, LOCALES, saveLocale, type Locale } from "./i18n";
 import type {
+  AppSettings,
   ConversionGroup,
   Flip,
   GroupOptions,
@@ -33,6 +34,7 @@ interface AppStore {
   viewMode: "grid" | "list";
   dropToNewGroup: boolean;
   sys: SystemInfo | null;
+  settings: AppSettings | null;
   presets: Preset[];
   groups: ConversionGroup[];
   history: HistoryRecord[];
@@ -52,6 +54,7 @@ interface AppStore {
   toolMultiSelected: Set<string>;
   toolMultiOut: string;
   toolMeta: MediaMetadata | null;
+  toolMetaInPlace: boolean;
   toolMetaStatus: string;
   customPresetDraft: CustomPresetDraft;
 }
@@ -64,6 +67,7 @@ const state: AppStore = {
   viewMode: "grid",
   dropToNewGroup: false,
   sys: null,
+  settings: null,
   presets: [],
   groups: [],
   history: [],
@@ -82,6 +86,7 @@ const state: AppStore = {
   toolMultiSelected: new Set(["mp4-h264", "audio-mp3", "anim-gif"]),
   toolMultiOut: "",
   toolMeta: null,
+  toolMetaInPlace: false,
   toolMetaStatus: "",
   customPresetDraft: {
     id: "",
@@ -132,6 +137,69 @@ function fmtDur(secs: number | null): string {
   const m = Math.floor(secs / 60);
   const s = (secs % 60).toFixed(1).padStart(4, "0");
   return m > 0 ? `${m}m${s}s` : `${secs.toFixed(1)}s`;
+}
+
+function fmtTimestamp(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat(state.locale, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(dt);
+  } catch {
+    return dt.toLocaleString();
+  }
+}
+
+function splitShellArgs(input: string): string[] | null {
+  const args: string[] = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let started = false;
+  for (const ch of input) {
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      started = true;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else cur += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      else if (ch === "\\") escaped = true;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      started = true;
+    } else if (ch === "'") {
+      inSingle = true;
+      started = true;
+    } else if (ch === '"') {
+      inDouble = true;
+      started = true;
+    } else if (/\s/.test(ch)) {
+      if (started) {
+        args.push(cur);
+        cur = "";
+        started = false;
+      }
+    } else {
+      cur += ch;
+      started = true;
+    }
+  }
+  if (escaped || inSingle || inDouble) return null;
+  if (started) args.push(cur);
+  return args;
 }
 
 function compatiblePresets(kind: ConversionGroup["kind"]): Preset[] {
@@ -189,6 +257,7 @@ function renderTopbar(): string {
             ${[1, 2, 3, 4, 6, 8].map((n) => `<option value="${n}" ${n === conc ? "selected" : ""}>${n}</option>`).join("")}
           </select>
         </label>
+        <button class="btn" id="btn-settings" title="${esc(s.settingsBtn)}" aria-label="${esc(s.settingsBtn)}">⚙</button>
         <button class="btn" id="btn-add-files">${esc(s.addFiles)}</button>
         <button class="btn primary" id="btn-start-all">${esc(s.convertAll)}</button>
         <button class="btn danger" id="btn-cancel-all">${esc(s.stopAll)}</button>
@@ -353,8 +422,15 @@ function renderItemCard(g: ConversionGroup, it: QueueItem): string {
             : ""
         }
         ${
+          it.status === "completed"
+            ? `<button class="btn sm" data-reconvert-item="${esc(it.id)}" data-gid="${esc(g.id)}">${esc(s.reconvertBtn)}</button>`
+            : it.status === "failed" || it.status === "cancelled"
+              ? `<button class="btn sm" data-reconvert-item="${esc(it.id)}" data-gid="${esc(g.id)}">${esc(s.retryBtn)}</button>`
+              : ""
+        }
+        ${
           it.output_paths.length
-            ? `<button class="btn sm" data-reveal="${esc(it.output_paths[0])}">${esc(s.showInFinder)}</button>`
+            ? `<button class="btn sm" data-reveal="${esc(it.output_paths[0])}">${esc(s.showInFinder)}${it.output_paths.length > 1 ? ` (${it.output_paths.length})` : ""}</button>`
             : ""
         }
         <button class="btn sm" data-remove-item="${esc(it.id)}" data-gid="${esc(g.id)}">${esc(s.removeBtn)}</button>
@@ -434,7 +510,11 @@ function renderQueueTab(): string {
                   .join("")}
               </select>
               <button class="btn sm" data-toggle-opts="${esc(g.id)}">${esc(s.optionsBtn)} ${isOpen ? "▴" : "▾"}</button>
-              <button class="btn sm primary" data-run-group="${esc(g.id)}">${esc(s.convertGroup)}</button>
+              ${
+                g.items.length > 0 && g.items.every((it) => it.status === "completed")
+                  ? `<button class="btn sm primary" data-reconvert-group="${esc(g.id)}">${esc(s.reconvertGroup)}</button>`
+                  : `<button class="btn sm primary" data-run-group="${esc(g.id)}">${esc(s.convertGroup)}</button>`
+              }
               <button class="btn sm danger" data-del-group="${esc(g.id)}">${esc(s.removeGroup)}</button>
             </div>
           </div>
@@ -555,6 +635,8 @@ function renderToolsTab(): string {
             <label class="field">${esc(s.metaTrack)}<input type="number" id="meta-track" value="${state.toolMeta.track ?? ""}" /></label>
           </div>
           <label class="field">${esc(s.metaComment)}<input type="text" id="meta-comment" value="${esc(state.toolMeta.comment)}" /></label>
+          <div class="item-meta">${esc(s.metaCopyHint)}</div>
+          <label class="field inline"><input type="checkbox" id="tool-meta-inplace" ${state.toolMetaInPlace ? "checked" : ""} /> ${esc(s.metaOverwriteOriginal)}</label>
           <button class="btn primary" id="tool-meta-save">${esc(s.saveMeta)} (${esc(state.toolMeta.backend)})</button>
         `
             : ""
@@ -621,11 +703,13 @@ function renderHistoryTab(): string {
                 <div class="item-name">${esc(h.inputs.map((p) => p.split("/").pop()).join(", "))}</div>
                 <span class="badge ${h.success ? "b-green" : "b-red"}">${esc(h.success ? s.successBadge : s.statusFailed)} · ${esc(h.preset_id)}</span>
               </div>
-              <div class="item-meta">${esc(h.timestamp)} ${h.used_hw_accel ? "· HW Accel" : ""}</div>
+              <div class="item-meta">${esc(fmtTimestamp(h.timestamp))}${h.used_hw_accel ? " · HW Accel" : ""}${h.outputs.length > 1 ? ` · ${h.outputs.length}` : ""}</div>
               ${h.error ? `<div style="color:var(--red);font-size:12px;">${esc(h.error)}</div>` : ""}
               ${
                 h.outputs.length
-                  ? `<div><button class="btn sm" data-reveal="${esc(h.outputs[0])}">${esc(s.showInFinder)}</button></div>`
+                  ? h.outputs_exist === false
+                    ? `<div class="item-meta">${esc(s.outputMissing)}</div>`
+                    : `<div><button class="btn sm" data-reveal="${esc(h.outputs[0])}">${esc(s.showInFinder)}${h.outputs.length > 1 ? ` (${h.outputs.length})` : ""}</button></div>`
                   : ""
               }
             </div>`
@@ -749,6 +833,17 @@ function bindItemCardEvents(root: ParentNode) {
       await api.cancelItem(btn.dataset.cancelItem!);
     };
   });
+  root.querySelectorAll<HTMLButtonElement>("[data-reconvert-item]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        state.groups = await api.reconvertItem(btn.dataset.gid!, btn.dataset.reconvertItem!);
+        showToast(t().toastQueueStarted);
+        render();
+      } catch (e) {
+        showToast(`${t().toastUpdateFailed}: ${String(e)}`);
+      }
+    };
+  });
   root.querySelectorAll<HTMLButtonElement>("[data-remove-item]").forEach((btn) => {
     btn.onclick = async () => {
       state.groups = await api.removeItem(btn.dataset.gid!, btn.dataset.removeItem!);
@@ -850,6 +945,88 @@ function openCloseConfirmDialog(activeCount: number) {
   });
 }
 
+function openSettingsModal() {
+  const s = t();
+  const cfg: AppSettings = state.settings ?? {
+    max_concurrency: state.sys?.max_concurrency ?? 4,
+    default_output_dir: null,
+    ffmpeg_path: null,
+    ffprobe_path: null,
+    rsvg_convert_path: null,
+  };
+  document.getElementById("settings-dialog")?.remove();
+  const dlg = document.createElement("dialog");
+  dlg.id = "settings-dialog";
+  dlg.className = "modal";
+  dlg.innerHTML = `
+    <h3>${esc(s.settingsTitle)}</h3>
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      <label class="field">
+        ${esc(s.concurrency)}
+        <select id="set-conc">
+          ${[1, 2, 3, 4, 6, 8].map((n) => `<option value="${n}" ${n === cfg.max_concurrency ? "selected" : ""}>${n}</option>`).join("")}
+        </select>
+      </label>
+      <label class="field">
+        ${esc(s.settingsDefaultOut)}
+        <div style="display:flex;gap:6px;">
+          <input type="text" id="set-out-dir" value="${esc(cfg.default_output_dir ?? "")}" placeholder="${esc(s.sameAsSource)}" />
+          <button type="button" class="btn sm" id="set-pick-dir">${esc(s.browse)}</button>
+          <button type="button" class="btn sm" id="set-clear-dir">${esc(s.reset)}</button>
+        </div>
+      </label>
+      <label class="field">
+        ${esc(s.settingsFfmpegPath)}
+        <input type="text" id="set-ffmpeg" value="${esc(cfg.ffmpeg_path ?? "")}" placeholder="${esc(s.settingsPathPlaceholder)}" />
+      </label>
+      <label class="field">
+        ${esc(s.settingsRsvgPath)}
+        <input type="text" id="set-rsvg" value="${esc(cfg.rsvg_convert_path ?? "")}" placeholder="${esc(s.settingsPathPlaceholder)}" />
+      </label>
+      <div class="item-meta">${esc(s.settingsRestartHint)}</div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn" id="set-cancel">${esc(s.cancelBtn)}</button>
+      <button type="button" class="btn primary" id="set-save">${esc(s.apply)}</button>
+    </div>
+  `;
+  document.body.appendChild(dlg);
+  dlg.showModal();
+
+  dlg.querySelector("#set-pick-dir")?.addEventListener("click", async () => {
+    const picked = await api.pickDirectory();
+    if (picked) (dlg.querySelector("#set-out-dir") as HTMLInputElement).value = picked;
+  });
+  dlg.querySelector("#set-clear-dir")?.addEventListener("click", () => {
+    (dlg.querySelector("#set-out-dir") as HTMLInputElement).value = "";
+  });
+  dlg.querySelector("#set-cancel")?.addEventListener("click", () => {
+    dlg.close();
+    dlg.remove();
+  });
+  dlg.querySelector("#set-save")?.addEventListener("click", async () => {
+    const clean = (sel: string) => (dlg.querySelector(sel) as HTMLInputElement).value.trim() || null;
+    const next: AppSettings = {
+      max_concurrency: Number((dlg.querySelector("#set-conc") as HTMLSelectElement).value || 4),
+      default_output_dir: clean("#set-out-dir"),
+      ffmpeg_path: clean("#set-ffmpeg"),
+      ffprobe_path: cfg.ffprobe_path,
+      rsvg_convert_path: clean("#set-rsvg"),
+    };
+    try {
+      const saved = await api.saveSettings(next);
+      state.settings = saved;
+      if (state.sys) state.sys.max_concurrency = saved.max_concurrency;
+      dlg.close();
+      dlg.remove();
+      render();
+      showToast(t().settingsSaved);
+    } catch (e) {
+      showToast(`${t().toastUpdateFailed}: ${String(e)}`);
+    }
+  });
+}
+
 function bindEvents() {
   const s = t();
 
@@ -886,6 +1063,7 @@ function bindEvents() {
     const paths = await api.pickFiles(true);
     await handleAddPaths(paths);
   };
+  document.getElementById("btn-settings")?.addEventListener("click", () => openSettingsModal());
   document.getElementById("btn-add-files")?.addEventListener("click", pickAndAdd);
   document.getElementById("empty-add-btn")?.addEventListener("click", pickAndAdd);
 
@@ -940,6 +1118,17 @@ function bindEvents() {
     btn.onclick = async () => {
       await api.startQueue(btn.dataset.runGroup!);
       showToast(s.toastGroupStarted);
+    };
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-reconvert-group]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        state.groups = await api.reconvertGroup(btn.dataset.reconvertGroup!);
+        showToast(s.toastGroupStarted);
+        render();
+      } catch (e) {
+        showToast(`${s.toastUpdateFailed}: ${String(e)}`);
+      }
     };
   });
   document.querySelectorAll<HTMLButtonElement>("[data-del-group]").forEach((btn) => {
@@ -1165,6 +1354,8 @@ function bindEvents() {
       render();
     }
   });
+  const metaInPlaceEl = document.getElementById("tool-meta-inplace") as HTMLInputElement | null;
+  if (metaInPlaceEl) metaInPlaceEl.onchange = () => (state.toolMetaInPlace = metaInPlaceEl.checked);
   document.getElementById("tool-meta-save")?.addEventListener("click", async () => {
     if (!state.toolMeta) return;
     const val = (id: string) => (document.getElementById(id) as HTMLInputElement).value;
@@ -1173,16 +1364,20 @@ function bindEvents() {
       return v ? Number(v) : null;
     };
     try {
-      state.toolMeta = await api.writeMetadata(state.toolMeta.path, {
-        title: val("meta-title"),
-        artist: val("meta-artist"),
-        album: val("meta-album"),
-        year: num("meta-year"),
-        genre: val("meta-genre"),
-        track: num("meta-track"),
-        comment: val("meta-comment"),
-      });
-      state.toolMetaStatus = `✓ (${state.toolMeta.backend})`;
+      state.toolMeta = await api.writeMetadata(
+        state.toolMeta.path,
+        {
+          title: val("meta-title"),
+          artist: val("meta-artist"),
+          album: val("meta-album"),
+          year: num("meta-year"),
+          genre: val("meta-genre"),
+          track: num("meta-track"),
+          comment: val("meta-comment"),
+        },
+        state.toolMetaInPlace
+      );
+      state.toolMetaStatus = `✓ ${state.toolMeta.path} (${state.toolMeta.backend})`;
       render();
     } catch (e) {
       state.toolMetaStatus = `✗ ${String(e)}`;
@@ -1208,7 +1403,9 @@ function bindEvents() {
     const description = state.customPresetDraft.desc.trim();
     const argsRaw = state.customPresetDraft.args.trim();
     if (!id || !name || !ext) return showToast(s.toastNeedPresetFields);
-    const custom_args = argsRaw ? argsRaw.split(/\s+/) : [];
+    const parsedArgs = argsRaw ? splitShellArgs(argsRaw) : [];
+    if (parsedArgs === null) return showToast(s.toastInvalidArgs);
+    const custom_args = parsedArgs;
     try {
       state.presets = await api.upsertCustomPreset({
         id,
@@ -1310,13 +1507,15 @@ function sameQueueStructure(a: ConversionGroup[], b: ConversionGroup[]): boolean
 
 async function bootstrap() {
   document.documentElement.lang = state.locale;
-  const [sys, presets, groups, history] = await Promise.all([
+  const [sys, settings, presets, groups, history] = await Promise.all([
     api.getSystemInfo(),
+    api.getSettings(),
     api.listPresets(),
     api.listGroups(),
     api.listHistory(100),
   ]);
   state.sys = sys;
+  state.settings = settings;
   state.presets = presets;
   state.groups = groups;
   state.history = history;

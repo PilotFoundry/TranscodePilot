@@ -198,3 +198,72 @@ impl PresetRegistry {
         &self.custom_store_path
     }
 }
+
+/// Split a shell-like FFmpeg argument string while respecting single/double quotes and backslash escapes.
+pub fn split_shell_args(input: &str) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut token_started = false;
+
+    for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            token_started = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => escaped = true,
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                token_started = true;
+            }
+            '\'' => {
+                in_single = true;
+                token_started = true;
+            }
+            '"' => {
+                in_double = true;
+                token_started = true;
+            }
+            c if c.is_whitespace() => {
+                if token_started {
+                    args.push(std::mem::take(&mut cur));
+                    token_started = false;
+                }
+            }
+            _ => {
+                cur.push(ch);
+                token_started = true;
+            }
+        }
+    }
+
+    if escaped || in_single || in_double {
+        return Err(CoreError::InvalidConfig(
+            "unterminated quote or escape in custom FFmpeg arguments".into(),
+        ));
+    }
+    if token_started {
+        args.push(cur);
+    }
+    Ok(args)
+}
