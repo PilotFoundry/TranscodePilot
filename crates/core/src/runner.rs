@@ -1,11 +1,27 @@
 use crate::error::{CoreError, Result};
 use crate::hw::ToolPaths;
 use crate::planner::FfmpegPlan;
+use std::io::Read;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+
+/// Local-only FFmpeg/ffprobe input trust-boundary flags (prevents network fetches & unbounded probing).
+pub const FFMPEG_INPUT_HARDENING: &[&str] = &[
+    "-protocol_whitelist",
+    "file,pipe",
+    "-probesize",
+    "64M",
+    "-analyzeduration",
+    "100000000",
+];
+
+pub const TIMEOUT_PROBE: Duration = Duration::from_secs(60);
+pub const TIMEOUT_SVG: Duration = Duration::from_secs(30);
+pub const TIMEOUT_ENCODE: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
 pub struct ProgressSample {
@@ -38,10 +54,109 @@ pub fn parse_speed_multiplier(speed: &str) -> Option<f64> {
     (v.is_finite() && v > 0.0).then_some(v)
 }
 
+/// Execute a blocking external command in an isolated Unix process group with timeout and cancellation support.
+pub fn run_command_bounded(
+    program: &Path,
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<Output> {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(CoreError::Cancelled);
+    }
+
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            kill_sync_process_group(pid, &mut child);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(CoreError::Cancelled);
+        }
+        if started.elapsed() >= timeout {
+            kill_sync_process_group(pid, &mut child);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(CoreError::Timeout {
+                secs: timeout.as_secs(),
+                detail: program.display().to_string(),
+            });
+        }
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn kill_sync_process_group(pid: u32, child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // Safety: sending SIGKILL to the process group explicitly created with `process_group(0)`.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub async fn run_ffmpeg_plan<F>(
     tools: &ToolPaths,
     plan: &FfmpegPlan,
     output_path: &Path,
+    cancel: CancellationToken,
+    on_progress: F,
+) -> Result<RunOutcome>
+where
+    F: FnMut(ProgressSample) + Send,
+{
+    run_ffmpeg_plan_with_timeout(tools, plan, output_path, TIMEOUT_ENCODE, cancel, on_progress)
+        .await
+}
+
+pub async fn run_ffmpeg_plan_with_timeout<F>(
+    tools: &ToolPaths,
+    plan: &FfmpegPlan,
+    output_path: &Path,
+    timeout: Duration,
     cancel: CancellationToken,
     mut on_progress: F,
 ) -> Result<RunOutcome>
@@ -53,6 +168,7 @@ where
         &plan.primary_args,
         plan.duration_secs,
         output_path,
+        timeout,
         cancel.clone(),
         &mut on_progress,
     )
@@ -63,15 +179,16 @@ where
             fell_back_to_sw: false,
         }),
         Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+        Err(err @ CoreError::Timeout { .. }) => Err(err),
         Err(first_err) => {
             if let Some(fb) = &plan.fallback_args {
-                // Clean partial output from failed HW run before retrying in software mode.
                 let _ = std::fs::remove_file(output_path);
                 run_single(
                     &tools.ffmpeg,
                     fb,
                     plan.duration_secs,
                     output_path,
+                    timeout,
                     cancel,
                     &mut on_progress,
                 )
@@ -92,6 +209,7 @@ async fn run_single<F>(
     raw_args: &[String],
     total_duration_secs: Option<f64>,
     output_path: &Path,
+    timeout: Duration,
     cancel: CancellationToken,
     on_progress: &mut F,
 ) -> Result<()>
@@ -103,7 +221,7 @@ where
     }
 
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-progress", "pipe:1", "-nostats", "-loglevel", "error"]);
+    cmd.args(["-nostdin", "-progress", "pipe:1", "-nostats", "-loglevel", "error"]);
     cmd.args(raw_args);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
@@ -127,6 +245,8 @@ where
     let mut lines = BufReader::new(stdout).lines();
     let mut cur_time_us: i64 = 0;
     let mut cur_speed: Option<String> = None;
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
 
     loop {
         tokio::select! {
@@ -134,6 +254,14 @@ where
                 kill_process_group(pid, &mut child).await;
                 let _ = std::fs::remove_file(output_path);
                 return Err(CoreError::Cancelled);
+            }
+            _ = &mut deadline => {
+                kill_process_group(pid, &mut child).await;
+                let _ = std::fs::remove_file(output_path);
+                return Err(CoreError::Timeout {
+                    secs: timeout.as_secs(),
+                    detail: "ffmpeg exceeded execution timeout".into(),
+                });
             }
             next = lines.next_line() => {
                 match next? {
@@ -185,6 +313,14 @@ where
             kill_process_group(pid, &mut child).await;
             let _ = std::fs::remove_file(output_path);
             return Err(CoreError::Cancelled);
+        }
+        _ = &mut deadline => {
+            kill_process_group(pid, &mut child).await;
+            let _ = std::fs::remove_file(output_path);
+            return Err(CoreError::Timeout {
+                secs: timeout.as_secs(),
+                detail: "ffmpeg exceeded execution timeout".into(),
+            });
         }
         st = child.wait() => st?,
     };

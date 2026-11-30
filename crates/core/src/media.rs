@@ -1,8 +1,8 @@
 use crate::error::{CoreError, Result};
 use crate::hw::ToolPaths;
+use crate::runner::{run_command_bounded, FFMPEG_INPUT_HARDENING, TIMEOUT_PROBE};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,18 +245,17 @@ pub fn probe_media(tools: &ToolPaths, path: &Path) -> Result<MediaInfo> {
         });
     }
 
-    // Video / Audio / Unknown -> ffprobe
-    let output = Command::new(&tools.ffprobe)
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .output()?;
+    // Video / Audio / Unknown -> hardened, bounded ffprobe
+    let mut probe_args: Vec<String> = vec!["-v".into(), "error".into()];
+    probe_args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+    probe_args.extend([
+        "-print_format".into(),
+        "json".into(),
+        "-show_format".into(),
+        "-show_streams".into(),
+        path.to_string_lossy().to_string(),
+    ]);
+    let output = run_command_bounded(&tools.ffprobe, &probe_args, TIMEOUT_PROBE, None)?;
 
     if !output.status.success() {
         return Err(CoreError::ProbeFailed {
@@ -372,19 +371,17 @@ pub fn probe_media(tools: &ToolPaths, path: &Path) -> Result<MediaInfo> {
 }
 
 fn probe_image_dims_ffprobe(tools: &ToolPaths, path: &Path) -> Option<(Option<u32>, Option<u32>)> {
-    let out = Command::new(&tools.ffprobe)
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_streams",
-            "-select_streams",
-            "v:0",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
+    let mut args: Vec<String> = vec!["-v".into(), "error".into()];
+    args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+    args.extend([
+        "-print_format".into(),
+        "json".into(),
+        "-show_streams".into(),
+        "-select_streams".into(),
+        "v:0".into(),
+        path.to_string_lossy().to_string(),
+    ]);
+    let out = run_command_bounded(&tools.ffprobe, &args, TIMEOUT_PROBE, None).ok()?;
     let parsed: FfprobeOutput = serde_json::from_slice(&out.stdout).ok()?;
     let st = parsed.streams.first()?;
     Some((st.width, st.height))

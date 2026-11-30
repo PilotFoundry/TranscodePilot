@@ -6,6 +6,7 @@ pub mod job;
 pub mod media;
 pub mod planner;
 pub mod preset;
+pub mod publish;
 pub mod queue;
 pub mod runner;
 pub mod svg;
@@ -22,5 +23,6 @@ pub use media::{
     discover_external_subtitles, probe_media, ExternalSubtitle, MediaInfo, MediaKind, TrackInfo,
 };
 pub use preset::{CustomQuality, Preset, PresetKind, PresetRegistry, QualityTier};
+pub use publish::{cleanup_stale_temp_files, OutputReservation};
 pub use queue::{ConversionQueueManager, DEFAULT_MAX_CONCURRENCY};
 pub use svg::{render_svg_to_image, validate_svg, SvgSize};

@@ -53,6 +53,8 @@ export const api = {
   startQueue: (groupId?: string) => invoke<void>("start_queue", { groupId: groupId ?? null }),
   cancelItem: (itemId: string) => invoke<boolean>("cancel_item", { itemId }),
   cancelAll: () => invoke<void>("cancel_all"),
+  hasActiveJobs: () => invoke<boolean>("has_active_jobs"),
+  cancelAndClose: () => invoke<void>("cancel_and_close"),
 
   listHistory: (limit = 100) => invoke<HistoryRecord[]>("list_history", { limit }),
   clearHistory: () => invoke<void>("clear_history"),
@@ -97,6 +99,8 @@ export const api = {
     listen<ProgressEvent>("conversion-progress", (e) => cb(e.payload)),
   onQueueUpdated: (cb: (groups: ConversionGroup[]) => void): Promise<UnlistenFn> =>
     listen<ConversionGroup[]>("queue-updated", (e) => cb(e.payload)),
+  onCloseBlocked: (cb: (activeCount: number) => void): Promise<UnlistenFn> =>
+    listen<number>("close-blocked-converting", (e) => cb(e.payload)),
   onNativeDrop: (
     onEnter: () => void,
     onLeave: () => void,

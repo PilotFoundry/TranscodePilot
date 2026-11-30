@@ -1,5 +1,6 @@
 use crate::error::{CoreError, Result};
 use crate::hw::ToolPaths;
+use crate::runner::{run_command_bounded, TIMEOUT_SVG};
 use image::{DynamicImage, GenericImageView};
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
@@ -7,7 +8,7 @@ use quick_xml::reader::NsReader;
 use quick_xml::XmlVersion;
 use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use tokio_util::sync::CancellationToken;
 
 pub const MAX_SVG_BYTES: usize = 20_000_000;
 pub const MAX_OUTPUT_DIMENSION: f64 = 16_384.0;
@@ -442,13 +443,20 @@ pub fn render_svg_to_image(
     path: &Path,
     explicit_width: Option<u32>,
     scale: f64,
+    cancel: &CancellationToken,
 ) -> Result<DynamicImage> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
     let rsvg = tools.rsvg_convert.as_ref().ok_or_else(|| {
         CoreError::ToolNotFound("rsvg-convert (install via `brew install librsvg`)".into())
     })?;
 
     let data = read_svg_bounded(path)?;
     let svg_size = validate_svg(&data)?;
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
 
     let mut args = vec!["--format".to_string(), "png".to_string()];
     if let Some(w) = explicit_width.filter(|&w| w > 0) {
@@ -502,33 +510,37 @@ pub fn render_svg_to_image(
         isolated_svg.to_string_lossy().to_string(),
     ]);
 
-    let out = Command::new(rsvg).args(&args).output();
+    let out = run_command_bounded(rsvg, &args, TIMEOUT_SVG, Some(cancel));
     let result = match out {
         Ok(o) if o.status.success() && rendered_png.is_file() => {
-            let img = image::open(&rendered_png)
-                .map_err(|e| CoreError::Svg(format!("Failed to decode rendered SVG: {e}")))?;
-            let (rw, rh) = img.dimensions();
-            if let Some(w) = explicit_width.filter(|&w| w > 0) {
-                if rw != w {
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
-                    return Err(CoreError::Svg(format!(
-                        "SVG renderer produced width {rw} instead of requested {w}."
-                    )));
+            if cancel.is_cancelled() {
+                Err(CoreError::Cancelled)
+            } else {
+                let img = image::open(&rendered_png)
+                    .map_err(|e| CoreError::Svg(format!("Failed to decode rendered SVG: {e}")))?;
+                let (rw, rh) = img.dimensions();
+                if let Some(w) = explicit_width.filter(|&w| w > 0) {
+                    if rw != w {
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        return Err(CoreError::Svg(format!(
+                            "SVG renderer produced width {rw} instead of requested {w}."
+                        )));
+                    }
                 }
+                if (rw as f64) * (rh as f64) > MAX_OUTPUT_PIXELS {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err(CoreError::Svg(
+                        "Rendered SVG exceeds 40 megapixel limit.".into(),
+                    ));
+                }
+                Ok(img)
             }
-            if (rw as f64) * (rh as f64) > MAX_OUTPUT_PIXELS {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                return Err(CoreError::Svg(
-                    "Rendered SVG exceeds 40 megapixel limit.".into(),
-                ));
-            }
-            Ok(img)
         }
         Ok(o) => Err(CoreError::EncodeFailed {
             code: o.status.code(),
             detail: String::from_utf8_lossy(&o.stderr).trim().to_string(),
         }),
-        Err(e) => Err(CoreError::Io(e)),
+        Err(e) => Err(e),
     };
 
     let _ = std::fs::remove_dir_all(&tmp_dir);

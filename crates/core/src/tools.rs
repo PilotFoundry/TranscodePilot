@@ -2,16 +2,18 @@ use crate::error::{CoreError, Result};
 use crate::hw::{HwCapabilities, ToolPaths};
 use crate::job::{GroupOptions, ItemOverrides, OutputDestination};
 use crate::media::{probe_media, MediaInfo};
-use crate::planner::{build_ffmpeg_plan, resolve_output_path};
+use crate::planner::build_ffmpeg_plan;
 use crate::preset::{PresetRegistry, QualityTier};
-use crate::runner::run_ffmpeg_plan;
+use crate::publish::OutputReservation;
+use crate::runner::{
+    run_command_bounded, run_ffmpeg_plan, FFMPEG_INPUT_HARDENING, TIMEOUT_ENCODE, TIMEOUT_PROBE,
+};
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, Tag, TagExt};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -52,12 +54,25 @@ pub fn mp4_faststart(tools: &ToolPaths, input: &Path, output: &Path) -> Result<P
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let out = Command::new(&tools.ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(input)
-        .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
-        .arg(output)
-        .output()?;
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+    args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+    args.extend([
+        "-i".into(),
+        input.to_string_lossy().to_string(),
+        "-map".into(),
+        "0".into(),
+        "-c".into(),
+        "copy".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        output.to_string_lossy().to_string(),
+    ]);
+    let out = run_command_bounded(&tools.ffmpeg, &args, TIMEOUT_ENCODE, None)?;
     if out.status.success() {
         Ok(output.to_path_buf())
     } else {
@@ -93,18 +108,27 @@ pub fn audio_image_to_video(
         } else {
             "aac"
         };
-        let mut cmd = Command::new(&tools.ffmpeg);
-        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-        cmd.args(["-loop", "1", "-framerate", "2", "-i"]);
-        cmd.arg(image_path);
-        cmd.arg("-i").arg(audio_path);
-        cmd.args([
-            "-vf",
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-c:v",
-            venc,
-            "-pix_fmt",
-            "yuv420p",
+        let mut args = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-y".into(),
+            "-loop".into(),
+            "1".into(),
+            "-framerate".into(),
+            "2".into(),
+        ];
+        args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+        args.extend(["-i".into(), image_path.to_string_lossy().to_string()]);
+        args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+        args.extend(["-i".into(), audio_path.to_string_lossy().to_string()]);
+        args.extend([
+            "-vf".into(),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+            "-c:v".into(),
+            venc.into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
         ]);
         if venc == "h264_videotoolbox" {
             let qv = match quality {
@@ -114,21 +138,26 @@ pub fn audio_image_to_video(
                 QualityTier::Ultra => "88",
                 _ => "65",
             };
-            cmd.args(["-q:v", qv]);
+            args.extend(["-q:v".into(), qv.into()]);
         } else {
-            cmd.args(["-tune", "stillimage", "-crf", "22"]);
+            args.extend([
+                "-tune".into(),
+                "stillimage".into(),
+                "-crf".into(),
+                "22".into(),
+            ]);
         }
-        cmd.args([
-            "-c:a",
-            aenc,
-            "-b:a",
-            "192k",
-            "-shortest",
-            "-movflags",
-            "+faststart",
+        args.extend([
+            "-c:a".into(),
+            aenc.into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-shortest".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            output.to_string_lossy().to_string(),
         ]);
-        cmd.arg(output);
-        Ok(cmd.output()?)
+        run_command_bounded(&tools.ffmpeg, &args, TIMEOUT_ENCODE, None)
     };
 
     let first = run_once(prefer_hw)?;
@@ -175,16 +204,25 @@ pub fn video_to_images(
         .unwrap_or("frame");
     let pattern = output_dir.join(format!("{stem}_%05d.{ext}"));
 
-    let mut cmd = Command::new(&tools.ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(input)
-        .args(["-vf", &format!("fps={fps}")]);
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+    args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+    args.extend([
+        "-i".into(),
+        input.to_string_lossy().to_string(),
+        "-vf".into(),
+        format!("fps={fps}"),
+    ]);
     if ext == "jpg" {
-        cmd.args(["-q:v", "2"]);
+        args.extend(["-q:v".into(), "2".into()]);
     }
-    cmd.arg(&pattern);
+    args.push(pattern.to_string_lossy().to_string());
 
-    let out = cmd.output()?;
+    let out = run_command_bounded(&tools.ffmpeg, &args, TIMEOUT_ENCODE, None)?;
     if !out.status.success() {
         return Err(CoreError::EncodeFailed {
             code: out.status.code(),
@@ -217,12 +255,23 @@ pub fn export_track(
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let out = Command::new(&tools.ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(input)
-        .args(["-map", &format!("0:{stream_index}"), "-c", "copy"])
-        .arg(output)
-        .output()?;
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+    args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+    args.extend([
+        "-i".into(),
+        input.to_string_lossy().to_string(),
+        "-map".into(),
+        format!("0:{stream_index}"),
+        "-c".into(),
+        "copy".into(),
+        output.to_string_lossy().to_string(),
+    ]);
+    let out = run_command_bounded(&tools.ffmpeg, &args, TIMEOUT_ENCODE, None)?;
     if out.status.success() {
         Ok(output.to_path_buf())
     } else {
@@ -263,7 +312,7 @@ pub struct MultiPresetResult {
     pub error: Option<String>,
 }
 
-/// 5. Convert one input file into multiple target presets concurrently.
+/// 5. Convert one input file into multiple target presets concurrently using atomic non-overwriting slots.
 pub async fn multi_preset_convert(
     tools: &ToolPaths,
     hw: &HwCapabilities,
@@ -285,13 +334,6 @@ pub async fn multi_preset_convert(
 
     for pid in preset_ids {
         let preset = registry.get(pid)?.clone();
-        let output = resolve_output_path(
-            input_path,
-            &preset,
-            &opts.destination,
-            opts.overwrite,
-            Some(&preset.id),
-        );
         let tools_c = tools.clone();
         let hw_c = hw.clone();
         let media_c = media.clone();
@@ -317,7 +359,6 @@ pub async fn multi_preset_convert(
                 &hw_c,
                 &media_c,
                 &preset,
-                &output,
                 &opts_c,
                 cancel_c,
             )
@@ -359,60 +400,69 @@ async fn execute_single_preset_task(
     hw: &HwCapabilities,
     media: &MediaInfo,
     preset: &crate::preset::Preset,
-    output: &Path,
     opts: &GroupOptions,
     cancel: CancellationToken,
 ) -> Result<PathBuf> {
     use crate::image_pdf::{convert_image, images_to_pdf, video_to_animated_webp_pure_rust};
     use crate::preset::PresetKind;
 
+    let reservation = OutputReservation::reserve(
+        &media.path,
+        &preset.extension,
+        &opts.destination,
+        opts.overwrite,
+        Some(&preset.id),
+    )?;
+    let temp_out = reservation.temp_path().to_path_buf();
+
     match preset.kind {
         PresetKind::Image => {
             let t = tools.clone();
             let i = media.path.clone();
-            let o = output.to_path_buf();
+            let o = temp_out;
             let fmt = preset.container.clone();
             let op = opts.clone();
+            let tok = cancel.clone();
             tokio::task::spawn_blocking(move || {
-                convert_image(&t, &i, &o, &fmt, &op, &ItemOverrides::default())
+                convert_image(&t, &i, &o, &fmt, &op, &ItemOverrides::default(), &tok)
             })
             .await
             .map_err(|e| CoreError::Image(e.to_string()))??;
-            Ok(output.to_path_buf())
         }
         PresetKind::PdfFromImages => {
             let t = tools.clone();
             let i = vec![media.path.clone()];
-            let o = output.to_path_buf();
+            let o = temp_out;
             let op = opts.clone();
-            tokio::task::spawn_blocking(move || images_to_pdf(&t, &i, &o, &op))
+            let tok = cancel.clone();
+            tokio::task::spawn_blocking(move || images_to_pdf(&t, &i, &o, &op, &tok))
                 .await
                 .map_err(|e| CoreError::Pdf(e.to_string()))??;
-            Ok(output.to_path_buf())
         }
         PresetKind::Animation
             if preset.video_codec.as_deref() == Some("webp_anim") && !hw.libwebp_anim =>
         {
             let t = tools.clone();
             let i = media.path.clone();
-            let o = output.to_path_buf();
+            let o = temp_out;
             let op = opts.clone();
+            let tok = cancel.clone();
             tokio::task::spawn_blocking(move || {
-                video_to_animated_webp_pure_rust(&t, &i, &o, &op, &ItemOverrides::default())
+                video_to_animated_webp_pure_rust(&t, &i, &o, &op, &ItemOverrides::default(), &tok)
             })
             .await
             .map_err(|e| CoreError::Image(e.to_string()))??;
-            Ok(output.to_path_buf())
         }
         _ => {
-            let plan = build_ffmpeg_plan(media, output, preset, opts, &ItemOverrides::default(), hw)?;
-            run_ffmpeg_plan(tools, &plan, output, cancel, |_| {}).await?;
-            Ok(output.to_path_buf())
+            let plan = build_ffmpeg_plan(media, &temp_out, preset, opts, &ItemOverrides::default(), hw)?;
+            run_ffmpeg_plan(tools, &plan, &temp_out, cancel, |_| {}).await?;
         }
     }
+
+    reservation.commit()
 }
 
-/// 6a. Read audio/video metadata using pure-Rust `lofty` (with ffprobe fallback).
+/// 6a. Read audio/video metadata using pure-Rust `lofty` (with hardened ffprobe fallback).
 pub fn read_metadata(tools: &ToolPaths, path: &Path) -> Result<MediaMetadata> {
     if let Ok(probe) = Probe::open(path) {
         if let Ok(tagged) = probe.read() {
@@ -435,10 +485,15 @@ pub fn read_metadata(tools: &ToolPaths, path: &Path) -> Result<MediaMetadata> {
         }
     }
 
-    let out = Command::new(&tools.ffprobe)
-        .args(["-v", "quiet", "-print_format", "json", "-show_format"])
-        .arg(path)
-        .output()?;
+    let mut args: Vec<String> = vec!["-v".into(), "error".into()];
+    args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+    args.extend([
+        "-print_format".into(),
+        "json".into(),
+        "-show_format".into(),
+        path.to_string_lossy().to_string(),
+    ]);
+    let out = run_command_bounded(&tools.ffprobe, &args, TIMEOUT_PROBE, None)?;
     if !out.status.success() {
         return Err(CoreError::Metadata(format!(
             "unable to read metadata for {}",
@@ -479,7 +534,7 @@ pub fn read_metadata(tools: &ToolPaths, path: &Path) -> Result<MediaMetadata> {
     })
 }
 
-/// 6b. Write metadata tags using `lofty` (with lossless `ffmpeg -c copy` fallback).
+/// 6b. Write metadata tags using `lofty` (with hardened `ffmpeg -c copy` fallback).
 pub fn write_metadata(
     tools: &ToolPaths,
     path: &Path,
@@ -545,33 +600,44 @@ pub fn write_metadata(
         .and_then(|e| e.to_str())
         .unwrap_or("mkv");
     let tmp = path.with_extension(format!("meta_tmp_{}.{ext}", uuid::Uuid::new_v4()));
-    let mut cmd = Command::new(&tools.ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(path)
-        .args(["-map", "0", "-c", "copy"]);
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+    args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+    args.extend([
+        "-i".into(),
+        path.to_string_lossy().to_string(),
+        "-map".into(),
+        "0".into(),
+        "-c".into(),
+        "copy".into(),
+    ]);
     if let Some(v) = &update.title {
-        cmd.args(["-metadata", &format!("title={v}")]);
+        args.extend(["-metadata".into(), format!("title={v}")]);
     }
     if let Some(v) = &update.artist {
-        cmd.args(["-metadata", &format!("artist={v}")]);
+        args.extend(["-metadata".into(), format!("artist={v}")]);
     }
     if let Some(v) = &update.album {
-        cmd.args(["-metadata", &format!("album={v}")]);
+        args.extend(["-metadata".into(), format!("album={v}")]);
     }
     if let Some(y) = update.year {
-        cmd.args(["-metadata", &format!("date={y}")]);
+        args.extend(["-metadata".into(), format!("date={y}")]);
     }
     if let Some(v) = &update.genre {
-        cmd.args(["-metadata", &format!("genre={v}")]);
+        args.extend(["-metadata".into(), format!("genre={v}")]);
     }
     if let Some(tr) = update.track {
-        cmd.args(["-metadata", &format!("track={tr}")]);
+        args.extend(["-metadata".into(), format!("track={tr}")]);
     }
     if let Some(v) = &update.comment {
-        cmd.args(["-metadata", &format!("comment={v}")]);
+        args.extend(["-metadata".into(), format!("comment={v}")]);
     }
-    cmd.arg(&tmp);
-    let out = cmd.output()?;
+    args.push(tmp.to_string_lossy().to_string());
+    let out = run_command_bounded(&tools.ffmpeg, &args, TIMEOUT_ENCODE, None)?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&tmp);
         return Err(CoreError::Metadata(
@@ -596,10 +662,12 @@ pub fn default_tool_output(
             .unwrap_or_else(|| PathBuf::from(".")),
         OutputDestination::Directory(d) => d.clone(),
     };
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
+    let stem = crate::publish::limited_stem(
+        input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output"),
+    );
     let mut candidate = dir.join(format!("{stem}_{suffix}.{ext}"));
     if candidate == input || candidate.exists() {
         for i in 1..10_000 {

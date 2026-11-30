@@ -3,7 +3,13 @@ use crate::hw::HwCapabilities;
 use crate::job::{Flip, GroupOptions, ItemOverrides, OutputDestination, Rotate, SubtitleMode};
 use crate::media::{MediaInfo, MediaKind};
 use crate::preset::{Preset, PresetKind, QualityTier};
+use crate::runner::FFMPEG_INPUT_HARDENING;
 use std::path::{Path, PathBuf};
+
+fn push_hardened_input(args: &mut Vec<String>, path: &Path) {
+    args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+    args.extend(["-i".into(), path.to_string_lossy().to_string()]);
+}
 
 #[derive(Debug, Clone)]
 pub struct FfmpegPlan {
@@ -577,7 +583,7 @@ fn build_standard_args(
         }
     }
 
-    args.extend(["-i".into(), input.path.to_string_lossy().to_string()]);
+    push_hardened_input(&mut args, &input.path);
 
     let has_soft_ext_sub = preset.kind == PresetKind::Video
         && overrides.subtitles.mode == SubtitleMode::AutoSoft
@@ -585,7 +591,7 @@ fn build_standard_args(
 
     if let Some(sub_path) = chosen_ext_sub {
         if has_soft_ext_sub {
-            args.extend(["-i".into(), sub_path.to_string_lossy().to_string()]);
+            push_hardened_input(&mut args, sub_path);
         }
     }
 
@@ -751,6 +757,7 @@ fn build_custom_ffmpeg_args(
         .any(|a| a.contains("{input}") || a.contains("{output}"))
     {
         let mut args = vec!["-hide_banner".into(), "-y".into()];
+        args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
         for a in &preset.custom_args {
             args.push(a.replace("{input}", &in_str).replace("{output}", &out_str));
         }
@@ -767,7 +774,7 @@ fn build_custom_ffmpeg_args(
             }
         }
     }
-    args.extend(["-i".into(), in_str]);
+    push_hardened_input(&mut args, &input.path);
     args.extend(preset.custom_args.clone());
     args.push(out_str);
     args
@@ -790,7 +797,7 @@ fn build_gif_args(
             }
         }
     }
-    args.extend(["-i".into(), input.path.to_string_lossy().to_string()]);
+    push_hardened_input(&mut args, &input.path);
     let fps = match opts.quality {
         QualityTier::Low => 10,
         QualityTier::Medium => 12,
@@ -834,7 +841,7 @@ fn build_animated_webp_ffmpeg_args(
             }
         }
     }
-    args.extend(["-i".into(), input.path.to_string_lossy().to_string()]);
+    push_hardened_input(&mut args, &input.path);
     let q = match opts.quality {
         QualityTier::Low => "55",
         QualityTier::Medium => "72",
@@ -951,6 +958,8 @@ pub fn build_stitch_plan(
         let mut args = vec![
             "-hide_banner".into(),
             "-y".into(),
+            "-protocol_whitelist".into(),
+            "file,pipe".into(),
             "-f".into(),
             "concat".into(),
             "-safe".into(),
@@ -981,7 +990,7 @@ pub fn build_stitch_plan(
         let mut args = vec!["-hide_banner".into(), "-y".into()];
         let mut used_hw = false;
         for m in inputs {
-            args.extend(["-i".into(), m.path.to_string_lossy().to_string()]);
+            push_hardened_input(&mut args, &m.path);
         }
         let n = inputs.len();
         let all_have_audio = inputs.iter().all(|m| !m.audio_tracks.is_empty());

@@ -1,13 +1,14 @@
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{Emitter, State};
 use tokio_util::sync::CancellationToken;
 use transcodepilot_core::{
-    probe_capabilities, probe_media, tools as media_tools, ConversionGroup, ConversionQueueManager,
-    GroupOptions, HistoryRecord, HistoryStore, HwCapabilities, ItemOverrides, MediaInfo,
-    OutputDestination, Preset, PresetRegistry, QualityTier, QueueItem, ToolPaths,
-    DEFAULT_MAX_CONCURRENCY,
+    cleanup_stale_temp_files, probe_capabilities, probe_media, tools as media_tools,
+    ConversionGroup, ConversionQueueManager, GroupOptions, HistoryRecord, HistoryStore,
+    HwCapabilities, ItemOverrides, MediaInfo, OutputDestination, Preset, PresetRegistry,
+    QualityTier, QueueItem, ToolPaths, DEFAULT_MAX_CONCURRENCY,
 };
 
 struct AppState {
@@ -180,6 +181,20 @@ async fn cancel_item(state: State<'_, AppState>, item_id: String) -> Result<bool
 async fn cancel_all(state: State<'_, AppState>) -> Result<(), String> {
     state.queue.cancel_all().await;
     Ok(())
+}
+
+#[tauri::command]
+async fn has_active_jobs(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.queue.active_job_count() > 0)
+}
+
+#[tauri::command]
+async fn cancel_and_close(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _ = state.queue.cancel_all_and_wait(Duration::from_secs(5)).await;
+    window.destroy().map_err(err_str)
 }
 
 #[tauri::command]
@@ -371,6 +386,8 @@ async fn tool_write_metadata(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = cleanup_stale_temp_files(Duration::from_secs(24 * 3600));
+
     let (tools, hw, startup_error) = match ToolPaths::discover(None, None) {
         Ok(t) => {
             let caps = probe_capabilities(&t);
@@ -400,6 +417,7 @@ pub fn run() {
     ));
 
     let q_for_events = queue.clone();
+    let q_for_close = queue.clone();
     let q_for_exit = queue.clone();
 
     tauri::Builder::default()
@@ -408,6 +426,15 @@ pub fn run() {
         .manage(AppState {
             queue,
             startup_error,
+        })
+        .on_window_event(move |window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let active = q_for_close.active_job_count();
+                if active > 0 {
+                    api.prevent_close();
+                    let _ = window.emit("close-blocked-converting", active);
+                }
+            }
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -435,6 +462,8 @@ pub fn run() {
             start_queue,
             cancel_item,
             cancel_all,
+            has_active_jobs,
+            cancel_and_close,
             list_history,
             clear_history,
             probe_single_file,
@@ -451,7 +480,9 @@ pub fn run() {
         .expect("error building TranscodePilot desktop app")
         .run(move |_app, event| {
             if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
-                tauri::async_runtime::block_on(q_for_exit.cancel_all());
+                let _ = tauri::async_runtime::block_on(
+                    q_for_exit.cancel_all_and_wait(Duration::from_secs(5)),
+                );
             }
         });
 }

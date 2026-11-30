@@ -14,8 +14,14 @@ pub enum CoreError {
     #[error("conversion failed (exit {code:?}): {detail}")]
     EncodeFailed { code: Option<i32>, detail: String },
 
+    #[error("conversion timed out after {secs}s: {detail}")]
+    Timeout { secs: u64, detail: String },
+
     #[error("conversion cancelled")]
     Cancelled,
+
+    #[error("not enough free disk space in destination folder: {0}")]
+    DiskFull(String),
 
     #[error("unsupported operation: {0}")]
     Unsupported(String),

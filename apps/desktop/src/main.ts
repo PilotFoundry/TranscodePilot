@@ -9,6 +9,7 @@ import type {
   MediaInfo,
   MediaMetadata,
   Preset,
+  ProgressEvent,
   QualityTier,
   QueueItem,
   Rotate,
@@ -17,6 +18,14 @@ import type {
 } from "./types";
 
 type TabId = "queue" | "tools" | "presets" | "history";
+
+interface CustomPresetDraft {
+  id: string;
+  name: string;
+  ext: string;
+  desc: string;
+  args: string;
+}
 
 interface AppStore {
   locale: Locale;
@@ -28,13 +37,14 @@ interface AppStore {
   groups: ConversionGroup[];
   history: HistoryRecord[];
   openOptionsGroupIds: Set<string>;
-  toast: string | null;
-  // Utility tools ephemeral state
+  // Utility tools & preset form draft state (preserved across renders)
   toolFaststartOut: string;
   toolAvImg: string;
   toolAvAud: string;
   toolAvOut: string;
   toolV2iInput: string;
+  toolV2iFps: string;
+  toolV2iFmt: string;
   toolV2iOut: string;
   toolTrackMedia: MediaInfo | null;
   toolTrackOut: string;
@@ -43,7 +53,10 @@ interface AppStore {
   toolMultiOut: string;
   toolMeta: MediaMetadata | null;
   toolMetaStatus: string;
+  customPresetDraft: CustomPresetDraft;
 }
+
+const DEFAULT_CUSTOM_PRESET_ARGS = "-c:v libx264 -crf 24 -preset fast -c:a aac -b:a 128k";
 
 const state: AppStore = {
   locale: detectLocale(),
@@ -55,12 +68,13 @@ const state: AppStore = {
   groups: [],
   history: [],
   openOptionsGroupIds: new Set(),
-  toast: null,
   toolFaststartOut: "",
   toolAvImg: "",
   toolAvAud: "",
   toolAvOut: "",
   toolV2iInput: "",
+  toolV2iFps: "1",
+  toolV2iFmt: "png",
   toolV2iOut: "",
   toolTrackMedia: null,
   toolTrackOut: "",
@@ -69,18 +83,33 @@ const state: AppStore = {
   toolMultiOut: "",
   toolMeta: null,
   toolMetaStatus: "",
+  customPresetDraft: {
+    id: "",
+    name: "",
+    ext: "mp4",
+    desc: "",
+    args: DEFAULT_CUSTOM_PRESET_ARGS,
+  },
 };
 
 const t = () => dict(state.locale);
 
 let toastTimer: number | null = null;
 function showToast(msg: string) {
-  state.toast = msg;
-  render();
+  let el = document.getElementById("toast-live");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "toast-live";
+    el.className = "toast";
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.hidden = false;
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
-    state.toast = null;
-    render();
+    if (el) el.hidden = true;
   }, 3500);
 }
 
@@ -263,6 +292,25 @@ function renderGroupOptions(g: ConversionGroup): string {
   `;
 }
 
+function itemStatusBadgeInfo(it: QueueItem): { cls: string; text: string } {
+  const s = t();
+  switch (it.status) {
+    case "pending":
+      return { cls: "b-gray", text: s.statusPending };
+    case "running":
+      return {
+        cls: "b-blue",
+        text: `${it.progress.toFixed(0)}%${it.speed ? " · " + it.speed : ""}`,
+      };
+    case "completed":
+      return { cls: "b-green", text: `${s.statusDone}${it.used_hw_accel ? " · HW" : ""}` };
+    case "failed":
+      return { cls: "b-red", text: s.statusFailed };
+    case "cancelled":
+      return { cls: "b-amber", text: s.statusCancelled };
+  }
+}
+
 function renderItemCard(g: ConversionGroup, it: QueueItem): string {
   const s = t();
   const m = it.media;
@@ -275,14 +323,8 @@ function renderItemCard(g: ConversionGroup, it: QueueItem): string {
     m.external_subtitles.length ? `${s.extSubs}(${m.external_subtitles.length})` : "",
   ].filter(Boolean);
 
-  const statusBadge = {
-    pending: `<span class="badge b-gray">${esc(s.statusPending)}</span>`,
-    running: `<span class="badge b-blue">${it.progress.toFixed(0)}%${it.speed ? " · " + esc(it.speed) : ""}</span>`,
-    completed: `<span class="badge b-green">${esc(s.statusDone)}${it.used_hw_accel ? " · HW" : ""}</span>`,
-    failed: `<span class="badge b-red">${esc(s.statusFailed)}</span>`,
-    cancelled: `<span class="badge b-amber">${esc(s.statusCancelled)}</span>`,
-  }[it.status];
-
+  const badge = itemStatusBadgeInfo(it);
+  const pct = Math.min(100, Math.max(0, it.progress));
   const fillCls =
     it.status === "completed" ? "done" : it.status === "failed" ? "fail" : "";
 
@@ -293,14 +335,14 @@ function renderItemCard(g: ConversionGroup, it: QueueItem): string {
   ].filter(Boolean);
 
   return `
-    <div class="item-card">
+    <div class="item-card" data-item-card="${esc(it.id)}" data-gid="${esc(g.id)}">
       <div class="item-top">
         <div class="item-name">${esc(m.file_name)}</div>
-        ${statusBadge}
+        <span class="badge ${badge.cls}" data-item-badge>${esc(badge.text)}</span>
       </div>
       <div class="item-meta">${esc(metaParts.join(" · "))}${ovTags.length ? " · [" + esc(ovTags.join("/")) + "]" : ""}</div>
-      <div class="progress-track">
-        <div class="progress-fill ${fillCls}" style="width:${Math.min(100, Math.max(0, it.progress))}%"></div>
+      <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}" data-item-track>
+        <div class="progress-fill ${fillCls}" data-item-bar style="width:${pct}%"></div>
       </div>
       ${it.error ? `<div style="color:var(--red);font-size:11.5px;word-break:break-word;">${esc(it.error)}</div>` : ""}
       <div class="item-actions">
@@ -444,8 +486,11 @@ function renderToolsTab(): string {
         <p>${esc(s.tool3Desc)}</p>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
           <button class="btn sm" id="tool-v2i-pick">${esc(s.pickVideo)}</button>
-          <input type="number" id="tool-v2i-fps" value="1" min="0.1" step="0.5" style="width:72px;" />
-          <select id="tool-v2i-fmt"><option value="png">PNG</option><option value="jpg">JPEG</option></select>
+          <input type="number" id="tool-v2i-fps" value="${esc(state.toolV2iFps)}" min="0.1" step="0.5" style="width:72px;" />
+          <select id="tool-v2i-fmt">
+            <option value="png" ${state.toolV2iFmt === "png" ? "selected" : ""}>PNG</option>
+            <option value="jpg" ${state.toolV2iFmt === "jpg" ? "selected" : ""}>JPEG</option>
+          </select>
           <button class="btn sm primary" id="tool-v2i-run">${esc(s.exportFrames)}</button>
         </div>
         <div class="item-meta">${esc(state.toolV2iInput || s.notSelected)}</div>
@@ -522,18 +567,19 @@ function renderToolsTab(): string {
 
 function renderPresetsTab(): string {
   const s = t();
+  const d = state.customPresetDraft;
   return `
     <div class="tool-card" style="margin-bottom:16px;">
       <h3>${esc(s.newCustomPreset)}</h3>
       <div class="modal-grid" style="margin:0;">
-        <label class="field">${esc(s.presetId)}<input type="text" id="cp-id" placeholder="my-720p-fast" /></label>
-        <label class="field">${esc(s.presetName)}<input type="text" id="cp-name" placeholder="720p Fast" /></label>
-        <label class="field">${esc(s.presetExt)}<input type="text" id="cp-ext" value="mp4" /></label>
-        <label class="field">${esc(s.presetDesc)}<input type="text" id="cp-desc" /></label>
+        <label class="field">${esc(s.presetId)}<input type="text" id="cp-id" placeholder="my-720p-fast" value="${esc(d.id)}" /></label>
+        <label class="field">${esc(s.presetName)}<input type="text" id="cp-name" placeholder="720p Fast" value="${esc(d.name)}" /></label>
+        <label class="field">${esc(s.presetExt)}<input type="text" id="cp-ext" value="${esc(d.ext)}" /></label>
+        <label class="field">${esc(s.presetDesc)}<input type="text" id="cp-desc" value="${esc(d.desc)}" /></label>
       </div>
       <label class="field">
         ${esc(s.presetArgs)}
-        <input type="text" id="cp-args" value="-c:v libx264 -crf 24 -preset fast -c:a aac -b:a 128k" />
+        <input type="text" id="cp-args" value="${esc(d.args)}" />
       </label>
       <div><button class="btn primary" id="btn-save-custom-preset">${esc(s.savePreset)}</button></div>
     </div>
@@ -690,6 +736,116 @@ function openItemEditModal(groupId: string, itemId: string) {
       showToast(t().toastOverridesSaved);
     } catch (e) {
       showToast(`${t().toastUpdateFailed}: ${String(e)}`);
+    }
+  });
+}
+
+function bindItemCardEvents(root: ParentNode) {
+  root.querySelectorAll<HTMLButtonElement>("[data-edit-item]").forEach((btn) => {
+    btn.onclick = () => openItemEditModal(btn.dataset.gid!, btn.dataset.editItem!);
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-cancel-item]").forEach((btn) => {
+    btn.onclick = async () => {
+      await api.cancelItem(btn.dataset.cancelItem!);
+    };
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-remove-item]").forEach((btn) => {
+    btn.onclick = async () => {
+      state.groups = await api.removeItem(btn.dataset.gid!, btn.dataset.removeItem!);
+      render();
+    };
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-reveal]").forEach((btn) => {
+    btn.onclick = () => api.revealInFinder(btn.dataset.reveal!);
+  });
+}
+
+function patchCardElement(g: ConversionGroup, it: QueueItem) {
+  const existing = document.querySelector<HTMLElement>(
+    `[data-item-card="${CSS.escape(it.id)}"]`
+  );
+  if (!existing) return;
+  const tpl = document.createElement("template");
+  tpl.innerHTML = renderItemCard(g, it).trim();
+  const nextEl = tpl.content.firstElementChild as HTMLElement | null;
+  if (!nextEl) return;
+  existing.replaceWith(nextEl);
+  bindItemCardEvents(nextEl);
+}
+
+function patchItemProgress(ev: ProgressEvent) {
+  const g = state.groups.find((x) => x.id === ev.group_id);
+  const it = g?.items.find((x) => x.id === ev.item_id);
+  if (!g || !it) return;
+
+  const prevStatus = it.status;
+  it.status = ev.status;
+  it.progress = ev.percent;
+  it.speed = ev.speed;
+  it.eta_secs = ev.eta_secs;
+  if (ev.output_paths.length) it.output_paths = ev.output_paths;
+  it.used_hw_accel = ev.used_hw_accel;
+  if (ev.status === "failed" || ev.status === "cancelled") it.error = ev.message;
+  else if (ev.status === "running") it.error = null;
+
+  // Never disturb inputs or other tabs during active conversion ticks.
+  if (state.tab !== "queue") return;
+
+  const card = document.querySelector<HTMLElement>(
+    `[data-item-card="${CSS.escape(it.id)}"]`
+  );
+  if (!card) return;
+
+  if (prevStatus === "running" && ev.status === "running") {
+    const pct = Math.min(100, Math.max(0, it.progress));
+    const badgeEl = card.querySelector<HTMLElement>("[data-item-badge]");
+    if (badgeEl) {
+      const info = itemStatusBadgeInfo(it);
+      badgeEl.className = `badge ${info.cls}`;
+      badgeEl.textContent = info.text;
+    }
+    const barEl = card.querySelector<HTMLElement>("[data-item-bar]");
+    if (barEl) barEl.style.width = `${pct}%`;
+    const trackEl = card.querySelector<HTMLElement>("[data-item-track]");
+    if (trackEl) trackEl.setAttribute("aria-valuenow", String(Math.round(pct)));
+  } else {
+    patchCardElement(g, it);
+  }
+}
+
+function openCloseConfirmDialog(activeCount: number) {
+  const s = t();
+  document.getElementById("close-confirm-dialog")?.remove();
+  const dlg = document.createElement("dialog");
+  dlg.id = "close-confirm-dialog";
+  dlg.className = "modal";
+  dlg.innerHTML = `
+    <h3>${esc(s.closeConfirmTitle)} (${activeCount})</h3>
+    <p style="margin:0 0 12px;color:var(--muted);">${esc(s.closeConfirmBody)}</p>
+    <div class="modal-footer">
+      <button type="button" class="btn" id="close-keep-btn">${esc(s.closeKeepRunning)}</button>
+      <button type="button" class="btn danger" id="close-stop-btn">${esc(s.closeStopAndQuit)}</button>
+    </div>
+  `;
+  document.body.appendChild(dlg);
+  dlg.showModal();
+
+  dlg.querySelector("#close-keep-btn")?.addEventListener("click", () => {
+    dlg.close();
+    dlg.remove();
+  });
+  dlg.querySelector("#close-stop-btn")?.addEventListener("click", async () => {
+    const stopBtn = dlg.querySelector<HTMLButtonElement>("#close-stop-btn");
+    if (stopBtn) {
+      stopBtn.disabled = true;
+      stopBtn.textContent = s.working;
+    }
+    try {
+      await api.cancelAndClose();
+    } catch (e) {
+      dlg.close();
+      dlg.remove();
+      showToast(String(e));
     }
   });
 }
@@ -875,23 +1031,7 @@ function bindEvents() {
     };
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-edit-item]").forEach((btn) => {
-    btn.onclick = () => openItemEditModal(btn.dataset.gid!, btn.dataset.editItem!);
-  });
-  document.querySelectorAll<HTMLButtonElement>("[data-cancel-item]").forEach((btn) => {
-    btn.onclick = async () => {
-      await api.cancelItem(btn.dataset.cancelItem!);
-    };
-  });
-  document.querySelectorAll<HTMLButtonElement>("[data-remove-item]").forEach((btn) => {
-    btn.onclick = async () => {
-      state.groups = await api.removeItem(btn.dataset.gid!, btn.dataset.removeItem!);
-      render();
-    };
-  });
-  document.querySelectorAll<HTMLButtonElement>("[data-reveal]").forEach((btn) => {
-    btn.onclick = () => api.revealInFinder(btn.dataset.reveal!);
-  });
+  bindItemCardEvents(document);
 
   // Tools bindings
   document.getElementById("tool-faststart-btn")?.addEventListener("click", async () => {
@@ -933,10 +1073,14 @@ function bindEvents() {
     const [f] = await api.pickFiles(false, [{ name: "Video", extensions: ["mp4", "mov", "mkv", "webm"] }]);
     if (f) { state.toolV2iInput = f; render(); }
   });
+  const v2iFpsEl = document.getElementById("tool-v2i-fps") as HTMLInputElement | null;
+  if (v2iFpsEl) v2iFpsEl.oninput = () => (state.toolV2iFps = v2iFpsEl.value);
+  const v2iFmtEl = document.getElementById("tool-v2i-fmt") as HTMLSelectElement | null;
+  if (v2iFmtEl) v2iFmtEl.onchange = () => (state.toolV2iFmt = v2iFmtEl.value);
   document.getElementById("tool-v2i-run")?.addEventListener("click", async () => {
     if (!state.toolV2iInput) return showToast(s.toastNeedVideo);
-    const fps = Number((document.getElementById("tool-v2i-fps") as HTMLInputElement).value || 1);
-    const fmt = (document.getElementById("tool-v2i-fmt") as HTMLSelectElement).value;
+    const fps = Number(state.toolV2iFps || 1);
+    const fmt = state.toolV2iFmt || "png";
     try {
       state.toolV2iOut = s.working;
       render();
@@ -1046,13 +1190,23 @@ function bindEvents() {
     }
   });
 
-  // Custom presets
+  // Custom presets draft sync & save
+  const bindDraft = (id: string, key: keyof CustomPresetDraft) => {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    if (el) el.oninput = () => (state.customPresetDraft[key] = el.value);
+  };
+  bindDraft("cp-id", "id");
+  bindDraft("cp-name", "name");
+  bindDraft("cp-ext", "ext");
+  bindDraft("cp-desc", "desc");
+  bindDraft("cp-args", "args");
+
   document.getElementById("btn-save-custom-preset")?.addEventListener("click", async () => {
-    const id = (document.getElementById("cp-id") as HTMLInputElement).value.trim();
-    const name = (document.getElementById("cp-name") as HTMLInputElement).value.trim();
-    const ext = (document.getElementById("cp-ext") as HTMLInputElement).value.trim();
-    const description = (document.getElementById("cp-desc") as HTMLInputElement).value.trim();
-    const argsRaw = (document.getElementById("cp-args") as HTMLInputElement).value.trim();
+    const id = state.customPresetDraft.id.trim();
+    const name = state.customPresetDraft.name.trim();
+    const ext = state.customPresetDraft.ext.trim();
+    const description = state.customPresetDraft.desc.trim();
+    const argsRaw = state.customPresetDraft.args.trim();
     if (!id || !name || !ext) return showToast(s.toastNeedPresetFields);
     const custom_args = argsRaw ? argsRaw.split(/\s+/) : [];
     try {
@@ -1074,6 +1228,13 @@ function bindEvents() {
         enabled: true,
         compatible_inputs: [],
       });
+      state.customPresetDraft = {
+        id: "",
+        name: "",
+        ext: "mp4",
+        desc: "",
+        args: DEFAULT_CUSTOM_PRESET_ARGS,
+      };
       render();
       showToast(s.toastPresetSaved);
     } catch (e) {
@@ -1132,9 +1293,19 @@ function render() {
         <div style="color:var(--muted);">${esc(s.dropOverlayDesc)}</div>
       </div>
     </div>
-    ${state.toast ? `<div class="toast">${esc(state.toast)}</div>` : ""}
   `;
   bindEvents();
+}
+
+function sameQueueStructure(a: ConversionGroup[], b: ConversionGroup[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].items.length !== b[i].items.length) return false;
+    for (let j = 0; j < a[i].items.length; j++) {
+      if (a[i].items[j].id !== b[i].items[j].id) return false;
+    }
+  }
+  return true;
 }
 
 async function bootstrap() {
@@ -1151,25 +1322,26 @@ async function bootstrap() {
   state.history = history;
   render();
 
-  await api.onProgress((ev) => {
-    const g = state.groups.find((x) => x.id === ev.group_id);
-    const it = g?.items.find((x) => x.id === ev.item_id);
-    if (it) {
-      it.status = ev.status;
-      it.progress = ev.percent;
-      it.speed = ev.speed;
-      it.eta_secs = ev.eta_secs;
-      if (ev.output_paths.length) it.output_paths = ev.output_paths;
-      it.used_hw_accel = ev.used_hw_accel;
-      if (ev.status === "failed" || ev.status === "cancelled") it.error = ev.message;
-      else if (ev.status === "running") it.error = null;
+  await api.onProgress((ev) => patchItemProgress(ev));
+
+  await api.onQueueUpdated((groupsNext) => {
+    const unchanged = sameQueueStructure(state.groups, groupsNext);
+    state.groups = groupsNext;
+    if (unchanged) {
+      if (state.tab === "queue") {
+        for (const g of state.groups) {
+          for (const it of g.items) {
+            patchCardElement(g, it);
+          }
+        }
+      }
+    } else {
       render();
     }
   });
 
-  await api.onQueueUpdated((groupsNext) => {
-    state.groups = groupsNext;
-    render();
+  await api.onCloseBlocked((activeCount) => {
+    openCloseConfirmDialog(activeCount);
   });
 
   await api.onNativeDrop(

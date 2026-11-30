@@ -172,6 +172,10 @@ const en = {
   toastNeedMulti: "Please select a file and at least one preset",
   toastNeedPresetFields: "Please fill in ID, name, and extension",
   working: "Working...",
+  closeConfirmTitle: "Conversions in Progress",
+  closeConfirmBody: "Stopping now will cancel active jobs and clean up temporary files.",
+  closeKeepRunning: "Keep Converting",
+  closeStopAndQuit: "Stop & Close",
 };
 
 export type Dict = typeof en;
@@ -323,6 +327,10 @@ const zhHans: Dict = {
   toastNeedMulti: "请选择源文件并至少勾选一个预设",
   toastNeedPresetFields: "请填写 ID、名称和扩展名",
   working: "处理中...",
+  closeConfirmTitle: "仍有转换任务正在运行",
+  closeConfirmBody: "现在关闭将取消所有进行中的任务并清理临时文件。",
+  closeKeepRunning: "继续转换",
+  closeStopAndQuit: "停止并关闭",
 };
 
 const zhHant: Dict = {
@@ -472,6 +480,10 @@ const zhHant: Dict = {
   toastNeedMulti: "請選擇來源檔案並至少勾選一個預設集",
   toastNeedPresetFields: "請填寫 ID、名稱與副檔名",
   working: "處理中...",
+  closeConfirmTitle: "仍有轉換任務正在執行",
+  closeConfirmBody: "現在關閉將取消所有進行中的任務並清理暫存檔。",
+  closeKeepRunning: "繼續轉換",
+  closeStopAndQuit: "停止並關閉",
 };
 
 const ja: Dict = {
@@ -621,6 +633,10 @@ const ja: Dict = {
   toastNeedMulti: "ファイルと 1 つ以上のプリセットを選択してください",
   toastNeedPresetFields: "ID・名前・拡張子を入力してください",
   working: "処理中...",
+  closeConfirmTitle: "変換ジョブが実行中です",
+  closeConfirmBody: "今閉じると実行中のジョブがキャンセルされ、一時ファイルが削除されます。",
+  closeKeepRunning: "変換を続ける",
+  closeStopAndQuit: "停止して閉じる",
 };
 
 const DICTS: Record<Locale, Dict> = { en, "zh-Hans": zhHans, "zh-Hant": zhHant, ja };

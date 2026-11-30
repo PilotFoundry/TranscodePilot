@@ -243,6 +243,7 @@ fn e2e_svg_rendering_via_librsvg() {
 
     // SVG -> PNG at exact explicit width 256
     let png_out = tmp.path().join("rendered.png");
+    let cancel = CancellationToken::new();
     convert_image(
         &tools,
         &svg_in,
@@ -253,6 +254,7 @@ fn e2e_svg_rendering_via_librsvg() {
             ..Default::default()
         },
         &ItemOverrides::default(),
+        &cancel,
     )
     .unwrap();
     let (w, h) = image::image_dimensions(&png_out).unwrap();
@@ -271,6 +273,7 @@ fn e2e_svg_rendering_via_librsvg() {
             ..Default::default()
         },
         &ItemOverrides::default(),
+        &cancel,
     )
     .unwrap();
     let (jw, jh) = image::image_dimensions(&jpg_out).unwrap();
@@ -585,25 +588,35 @@ fn e2e_images_and_pdf_suite() {
         ..Default::default()
     };
 
+    let cancel = CancellationToken::new();
     for (fmt, ext) in [("jpeg", "jpg"), ("png", "png"), ("webp", "webp"), ("avif", "avif")] {
         let out = tmp.path().join(format!("out.{ext}"));
-        convert_image(&tools, &img1, &out, fmt, &opts, &ItemOverrides::default())
+        convert_image(&tools, &img1, &out, fmt, &opts, &ItemOverrides::default(), &cancel)
             .unwrap_or_else(|e| panic!("image -> {fmt} failed: {e}"));
         assert!(out.is_file() && std::fs::metadata(&out).unwrap().len() > 100);
     }
 
     let pdf1 = tmp.path().join("album1.pdf");
     let pdf2 = tmp.path().join("album2.pdf");
-    images_to_pdf(&tools, &[img1.clone(), img2.clone()], &pdf1, &GroupOptions::default()).unwrap();
-    images_to_pdf(&tools, &[img1], &pdf2, &GroupOptions::default()).unwrap();
+    images_to_pdf(
+        &tools,
+        &[img1.clone(), img2.clone()],
+        &pdf1,
+        &GroupOptions::default(),
+        &cancel,
+    )
+    .unwrap();
+    images_to_pdf(&tools, &[img1], &pdf2, &GroupOptions::default(), &cancel).unwrap();
     assert_eq!(probe_media(&tools, &pdf1).unwrap().page_count, Some(2));
 
     let merged = tmp.path().join("merged.pdf");
-    merge_pdfs(&[pdf1, pdf2], &merged).unwrap();
+    merge_pdfs(&[pdf1, pdf2], &merged, &cancel).unwrap();
     assert_eq!(probe_media(&tools, &merged).unwrap().page_count, Some(3));
 
     let png_dir = tmp.path().join("pdf_pngs");
-    let rendered_png = pdf_to_images(&tools, &merged, &png_dir, "png", 96, QualityTier::Medium).unwrap();
+    let rendered_png =
+        pdf_to_images(&tools, &merged, &png_dir, "png", 96, QualityTier::Medium, false, &cancel)
+            .unwrap();
     assert_eq!(rendered_png.len(), 3);
     for p in &rendered_png {
         let (w, h) = image::image_dimensions(p).unwrap();
@@ -611,7 +624,9 @@ fn e2e_images_and_pdf_suite() {
     }
 
     let jpg_dir = tmp.path().join("pdf_jpgs");
-    let rendered_jpg = pdf_to_images(&tools, &merged, &jpg_dir, "jpeg", 96, QualityTier::High).unwrap();
+    let rendered_jpg =
+        pdf_to_images(&tools, &merged, &jpg_dir, "jpeg", 96, QualityTier::High, false, &cancel)
+            .unwrap();
     assert_eq!(rendered_jpg.len(), 3);
 }
 
@@ -761,4 +776,160 @@ async fn e2e_cancellation_cleanup_and_error_handling() {
     let item = &done[0].items[0];
     assert_eq!(item.status, JobStatus::Failed);
     assert!(item.error.as_deref().is_some_and(|e| !e.is_empty()));
+}
+
+#[tokio::test]
+async fn e2e_p0_concurrent_duplicate_filenames_and_double_run_guard() {
+    let tools = ToolPaths::discover(None, None).unwrap();
+    let hw = probe_capabilities(&tools);
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("shared_out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // Four distinct folders with identical source filename `same.png`
+    let mut inputs = Vec::new();
+    for i in 0..4u8 {
+        let sub = tmp.path().join(format!("d{i}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        inputs.push(make_test_image(&sub, "same.png", 64, 64, [40 * i, 120, 200]));
+    }
+
+    let reg = PresetRegistry::load(Some(tmp.path().join("p.toml"))).unwrap();
+    let history_path = tmp.path().join("hist.jsonl");
+    let mgr = ConversionQueueManager::new(
+        tools,
+        hw,
+        reg,
+        HistoryStore::new(Some(history_path)),
+        4,
+    );
+
+    let groups = mgr.add_files(&inputs, None, true).await.unwrap();
+    let gid = groups[0].id.clone();
+    mgr.update_group(
+        &gid,
+        None,
+        Some("img-jpeg".into()),
+        Some(GroupOptions {
+            destination: OutputDestination::Directory(out_dir.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Concurrent double `run_queue` must not schedule any item twice.
+    let (r1, r2) = tokio::join!(mgr.run_queue(Some(&gid)), mgr.run_queue(Some(&gid)));
+    let final_groups = r1.unwrap();
+    r2.unwrap();
+
+    let items = &final_groups.iter().find(|g| g.id == gid).unwrap().items;
+    assert_eq!(items.len(), 4);
+    let mut produced: Vec<String> = items
+        .iter()
+        .map(|it| {
+            assert_eq!(it.status, JobStatus::Completed, "err={:?}", it.error);
+            it.output_paths[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    produced.sort();
+    assert_eq!(
+        produced,
+        vec!["same-1.jpg", "same-2.jpg", "same-3.jpg", "same.jpg"]
+    );
+
+    // Zero leftover `.tp-tmp-*` files in destination
+    let leftovers: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tp-tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+    // History has exactly 4 entries (proving double run_queue never ran any item twice)
+    let hist = mgr.history().list(20).unwrap();
+    assert_eq!(hist.len(), 4);
+    assert_eq!(mgr.active_job_count(), 0);
+}
+
+#[test]
+fn unit_p0_protocol_whitelist_timeout_cancellation_and_stale_cleanup() {
+    use std::time::Duration;
+    use transcodepilot_core::publish::cleanup_stale_temp_files;
+    use transcodepilot_core::runner::{run_command_bounded, FFMPEG_INPUT_HARDENING};
+
+    let tools = ToolPaths::discover(None, None).unwrap();
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Protocol whitelist blocks network URLs in ffprobe
+    let mut probe_args: Vec<String> = FFMPEG_INPUT_HARDENING
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    probe_args.extend(["-v".into(), "error".into(), "http://127.0.0.1:1/nope.mp4".into()]);
+    let out = run_command_bounded(&tools.ffprobe, &probe_args, Duration::from_secs(5), None)
+        .expect("ffprobe executes");
+    assert!(!out.status.success(), "http:// input must be rejected by protocol whitelist");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    assert!(
+        stderr.contains("whitelist") || stderr.contains("protocol") || stderr.contains("invalid"),
+        "expected protocol whitelist error, got: {stderr}"
+    );
+
+    // 2. Bounded command timeout terminates hanging child processes cleanly
+    let err = run_command_bounded(
+        Path::new("/bin/sleep"),
+        &["5".to_string()],
+        Duration::from_millis(120),
+        None,
+    )
+    .expect_err("sleep must time out");
+    assert!(matches!(err, transcodepilot_core::CoreError::Timeout { .. }));
+
+    // 3. CancellationToken cancels SVG & PDF conversions cleanly without partial outputs
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let svg_in = fixtures_dir().join("SVGEffects/transparency.svg");
+    let svg_out = tmp.path().join("never.png");
+    let svg_err = convert_image(
+        &tools,
+        &svg_in,
+        &svg_out,
+        "png",
+        &GroupOptions::default(),
+        &ItemOverrides::default(),
+        &cancelled,
+    )
+    .expect_err("cancelled SVG must fail with Cancelled");
+    assert!(matches!(svg_err, transcodepilot_core::CoreError::Cancelled));
+    assert!(!svg_out.exists());
+
+    let img = make_test_image(tmp.path(), "p.png", 64, 64, [10, 20, 30]);
+    let pdf = tmp.path().join("doc.pdf");
+    images_to_pdf(&tools, &[img], &pdf, &GroupOptions::default(), &CancellationToken::new()).unwrap();
+    let pdf_out_dir = tmp.path().join("pdf_cancel");
+    let pdf_err = pdf_to_images(
+        &tools,
+        &pdf,
+        &pdf_out_dir,
+        "png",
+        96,
+        QualityTier::Medium,
+        false,
+        &cancelled,
+    )
+    .expect_err("cancelled PDF render must return Cancelled");
+    assert!(matches!(pdf_err, transcodepilot_core::CoreError::Cancelled));
+
+    // 4. Stale temp file cleanup removes old tp_* markers
+    let marker = std::env::temp_dir().join(format!("tp_test_stale_{}", uuid::Uuid::new_v4()));
+    std::fs::write(&marker, b"stale").unwrap();
+    assert!(marker.exists());
+    let removed = cleanup_stale_temp_files(Duration::ZERO);
+    assert!(removed >= 1);
+    assert!(!marker.exists());
 }

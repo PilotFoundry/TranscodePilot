@@ -1,14 +1,24 @@
 use crate::error::{CoreError, Result};
 use crate::hw::ToolPaths;
-use crate::job::{CropRect, Flip, GroupOptions, ItemOverrides, Rotate};
+use crate::job::{CropRect, Flip, GroupOptions, ItemOverrides, OutputDestination, Rotate};
 use crate::preset::QualityTier;
+use crate::publish::OutputReservation;
+use crate::runner::{run_command_bounded, FFMPEG_INPUT_HARDENING, TIMEOUT_ENCODE};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
 use lopdf::{dictionary, Document, Object, ObjectId, Stream};
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use tokio_util::sync::CancellationToken;
+
+fn check_cancel(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        Err(CoreError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
 
 /// Composite transparent pixels onto an opaque white canvas (standard for JPEG and explicit white background).
 pub fn flatten_white_background(img: &DynamicImage) -> image::RgbImage {
@@ -34,20 +44,36 @@ fn is_svg_path(path: &Path) -> bool {
 }
 
 /// Load any supported image (SVG via safety-validated `rsvg-convert`, raster via `image` crate,
-/// with ffmpeg/sips fallback for HEIC/AVIF).
-pub fn load_image(tools: &ToolPaths, path: &Path, opts: &GroupOptions) -> Result<DynamicImage> {
+/// with hardened ffmpeg/sips fallback for HEIC/AVIF).
+pub fn load_image(
+    tools: &ToolPaths,
+    path: &Path,
+    opts: &GroupOptions,
+    cancel: &CancellationToken,
+) -> Result<DynamicImage> {
+    check_cancel(cancel)?;
     if is_svg_path(path) {
-        return crate::svg::render_svg_to_image(tools, path, opts.max_width, opts.svg_scale);
+        return crate::svg::render_svg_to_image(tools, path, opts.max_width, opts.svg_scale, cancel);
     }
     if let Ok(img) = image::open(path) {
+        check_cancel(cancel)?;
         return Ok(img);
     }
-    // Decode HEIC/AVIF via ffmpeg into PNG in memory.
-    let out = Command::new(&tools.ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
-        .arg(path)
-        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
-        .output()?;
+    // Decode HEIC/AVIF via hardened ffmpeg into PNG in memory.
+    let mut ff_args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+    ff_args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+    ff_args.extend([
+        "-i".into(),
+        path.to_string_lossy().to_string(),
+        "-frames:v".into(),
+        "1".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "-vcodec".into(),
+        "png".into(),
+        "-".into(),
+    ]);
+    let out = run_command_bounded(&tools.ffmpeg, &ff_args, TIMEOUT_ENCODE, Some(cancel))?;
     if out.status.success() && !out.stdout.is_empty() {
         return image::load_from_memory_with_format(&out.stdout, ImageFormat::Png)
             .map_err(|e| CoreError::Image(e.to_string()));
@@ -55,17 +81,22 @@ pub fn load_image(tools: &ToolPaths, path: &Path, opts: &GroupOptions) -> Result
     // macOS sips fallback for HEIC decode if ffmpeg couldn't decode
     if let Some(sips) = &tools.sips {
         let tmp = std::env::temp_dir().join(format!("tp_dec_{}.png", uuid::Uuid::new_v4()));
-        let st = Command::new(sips)
-            .args(["-s", "format", "png"])
-            .arg(path)
-            .arg("--out")
-            .arg(&tmp)
-            .status()?;
-        if st.success() {
-            let res = image::open(&tmp).map_err(|e| CoreError::Image(e.to_string()));
-            let _ = std::fs::remove_file(&tmp);
-            return res;
-        }
+        let sips_args = vec![
+            "-s".into(),
+            "format".into(),
+            "png".into(),
+            path.to_string_lossy().to_string(),
+            "--out".into(),
+            tmp.to_string_lossy().to_string(),
+        ];
+        let out = run_command_bounded(sips, &sips_args, TIMEOUT_ENCODE, Some(cancel));
+        let res = match out {
+            Ok(o) if o.status.success() => image::open(&tmp).map_err(|e| CoreError::Image(e.to_string())),
+            Err(e) => Err(e),
+            _ => Err(CoreError::Image(format!("failed to decode image: {}", path.display()))),
+        };
+        let _ = std::fs::remove_file(&tmp);
+        return res;
     }
     Err(CoreError::Image(format!(
         "failed to decode image: {}",
@@ -135,12 +166,15 @@ pub fn convert_image(
     target_format: &str,
     opts: &GroupOptions,
     overrides: &ItemOverrides,
+    cancel: &CancellationToken,
 ) -> Result<()> {
+    check_cancel(cancel)?;
     let from_svg = is_svg_path(input);
-    let img = load_image(tools, input, opts)?;
-    // SVG width is already rasterized directly at requested max_width; only apply height cap if explicitly given.
+    let img = load_image(tools, input, opts, cancel)?;
+    check_cancel(cancel)?;
     let skip_resize = from_svg && opts.max_height.is_none();
     let img = apply_image_transforms(img, opts, overrides.crop, skip_resize);
+    check_cancel(cancel)?;
     let q = quality_to_percent(opts.quality);
 
     if let Some(parent) = output.parent() {
@@ -150,6 +184,7 @@ pub fn convert_image(
     match target_format.to_ascii_lowercase().as_str() {
         "jpeg" | "jpg" => {
             let rgb = flatten_white_background(&img);
+            check_cancel(cancel)?;
             let mut file = std::fs::File::create(output)?;
             let mut enc = JpegEncoder::new_with_quality(&mut file, q);
             enc.encode_image(&rgb)
@@ -170,11 +205,12 @@ pub fn convert_image(
                     image_webp::ColorType::Rgba8,
                 )
                 .map_err(|e| CoreError::Image(format!("webp encode failed: {e:?}")))?;
+            check_cancel(cancel)?;
             std::fs::write(output, out_bytes)?;
             Ok(())
         }
-        "avif" => encode_avif_via_ffmpeg(tools, &img, output, opts.quality),
-        "heic" | "heif" => encode_heic(tools, &img, output, q),
+        "avif" => encode_avif_via_ffmpeg(tools, &img, output, opts.quality, cancel),
+        "heic" | "heif" => encode_heic(tools, &img, output, q, cancel),
         other => Err(CoreError::Unsupported(format!(
             "unsupported target image format: {other}"
         ))),
@@ -186,7 +222,9 @@ fn encode_avif_via_ffmpeg(
     img: &DynamicImage,
     output: &Path,
     quality: QualityTier,
+    cancel: &CancellationToken,
 ) -> Result<()> {
+    check_cancel(cancel)?;
     let tmp_png = std::env::temp_dir().join(format!("tp_avif_{}.png", uuid::Uuid::new_v4()));
     img.save_with_format(&tmp_png, ImageFormat::Png)
         .map_err(|e| CoreError::Image(e.to_string()))?;
@@ -199,60 +237,76 @@ fn encode_avif_via_ffmpeg(
         _ => "30",
     };
 
-    let res = Command::new(&tools.ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(&tmp_png)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-c:v",
-            "libsvtav1",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            crf,
-            "-f",
-            "avif",
-        ])
-        .arg(output)
-        .output()?;
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+    args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
+    args.extend([
+        "-i".into(),
+        tmp_png.to_string_lossy().to_string(),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+        "-c:v".into(),
+        "libsvtav1".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-crf".into(),
+        crf.into(),
+        "-f".into(),
+        "avif".into(),
+        output.to_string_lossy().to_string(),
+    ]);
 
+    let res = run_command_bounded(&tools.ffmpeg, &args, TIMEOUT_ENCODE, Some(cancel));
     let _ = std::fs::remove_file(&tmp_png);
-    if res.status.success() {
+    let out = res?;
+    if out.status.success() {
         Ok(())
     } else {
+        let _ = std::fs::remove_file(output);
         Err(CoreError::EncodeFailed {
-            code: res.status.code(),
-            detail: String::from_utf8_lossy(&res.stderr).trim().to_string(),
+            code: out.status.code(),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         })
     }
 }
 
-fn encode_heic(tools: &ToolPaths, img: &DynamicImage, output: &Path, quality: u8) -> Result<()> {
+fn encode_heic(
+    tools: &ToolPaths,
+    img: &DynamicImage,
+    output: &Path,
+    quality: u8,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    check_cancel(cancel)?;
     let tmp_png = std::env::temp_dir().join(format!("tp_heic_{}.png", uuid::Uuid::new_v4()));
     img.save_with_format(&tmp_png, ImageFormat::Png)
         .map_err(|e| CoreError::Image(e.to_string()))?;
 
     if let Some(sips) = &tools.sips {
-        let out = Command::new(sips)
-            .args([
-                "-s",
-                "format",
-                "heic",
-                "-s",
-                "formatOptions",
-                &quality.to_string(),
-            ])
-            .arg(&tmp_png)
-            .arg("--out")
-            .arg(output)
-            .output()?;
+        let args = vec![
+            "-s".into(),
+            "format".into(),
+            "heic".into(),
+            "-s".into(),
+            "formatOptions".into(),
+            quality.to_string(),
+            tmp_png.to_string_lossy().to_string(),
+            "--out".into(),
+            output.to_string_lossy().to_string(),
+        ];
+        let res = run_command_bounded(sips, &args, TIMEOUT_ENCODE, Some(cancel));
         let _ = std::fs::remove_file(&tmp_png);
+        let out = res?;
         if out.status.success() && output.is_file() {
             return Ok(());
         }
+        let _ = std::fs::remove_file(output);
         return Err(CoreError::EncodeFailed {
             code: out.status.code(),
             detail: format!(
@@ -268,14 +322,16 @@ fn encode_heic(tools: &ToolPaths, img: &DynamicImage, output: &Path, quality: u8
     ))
 }
 
-/// Pure-Rust animated WebP encoder fallback (extracts frames via ffmpeg -> VP8L via `image-webp` -> RIFF ANIM muxer).
+/// Pure-Rust animated WebP encoder fallback (extracts frames via hardened ffmpeg -> VP8L -> RIFF ANIM muxer).
 pub fn video_to_animated_webp_pure_rust(
     tools: &ToolPaths,
     input: &Path,
     output: &Path,
     opts: &GroupOptions,
     overrides: &ItemOverrides,
+    cancel: &CancellationToken,
 ) -> Result<()> {
+    check_cancel(cancel)?;
     let tmp_dir = std::env::temp_dir().join(format!("tp_awebp_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_dir)?;
 
@@ -299,6 +355,7 @@ pub fn video_to_animated_webp_pure_rust(
             }
         }
     }
+    args.extend(FFMPEG_INPUT_HARDENING.iter().map(|s| (*s).to_string()));
     args.extend(["-i".into(), input.to_string_lossy().to_string()]);
     let mut filters = crate::planner::build_video_filters(opts, overrides, None, false);
     if opts.max_width.is_none() && opts.max_height.is_none() {
@@ -311,7 +368,13 @@ pub fn video_to_animated_webp_pure_rust(
         tmp_dir.join("frame_%05d.png").to_string_lossy().to_string(),
     ]);
 
-    let st = Command::new(&tools.ffmpeg).args(&args).output()?;
+    let st = match run_command_bounded(&tools.ffmpeg, &args, TIMEOUT_ENCODE, Some(cancel)) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(e);
+        }
+    };
     if !st.status.success() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(CoreError::EncodeFailed {
@@ -335,7 +398,7 @@ pub fn video_to_animated_webp_pure_rust(
         });
     }
 
-    let res = mux_png_frames_to_animated_webp(&frames, frame_delay_ms, output);
+    let res = mux_png_frames_to_animated_webp(&frames, frame_delay_ms, output, cancel);
     let _ = std::fs::remove_dir_all(&tmp_dir);
     res
 }
@@ -359,7 +422,9 @@ pub fn mux_png_frames_to_animated_webp(
     frame_paths: &[PathBuf],
     delay_ms: u32,
     output: &Path,
+    cancel: &CancellationToken,
 ) -> Result<()> {
+    check_cancel(cancel)?;
     let first = image::open(&frame_paths[0])
         .map_err(|e| CoreError::Image(e.to_string()))?
         .to_rgba8();
@@ -369,7 +434,6 @@ pub fn mux_png_frames_to_animated_webp(
     let mut body = Vec::new();
     body.extend_from_slice(b"WEBP");
 
-    // VP8X: flags = Animation (0x02) | Alpha (0x10)
     let mut vp8x = Vec::with_capacity(10);
     vp8x.push(0x12);
     vp8x.extend_from_slice(&[0, 0, 0]);
@@ -377,11 +441,11 @@ pub fn mux_png_frames_to_animated_webp(
     write_u24_le(&mut vp8x, canvas_h - 1);
     push_riff_chunk(&mut body, b"VP8X", &vp8x);
 
-    // ANIM: transparent background, infinite loop (0)
     let anim = [0u8, 0, 0, 0, 0, 0];
     push_riff_chunk(&mut body, b"ANIM", &anim);
 
     for (idx, fp) in frame_paths.iter().enumerate() {
+        check_cancel(cancel)?;
         let rgba = if idx == 0 {
             first.clone()
         } else {
@@ -404,7 +468,6 @@ pub fn mux_png_frames_to_animated_webp(
             )
             .map_err(|e| CoreError::Image(format!("webp frame encode failed: {e:?}")))?;
 
-        // Strip 12-byte `RIFF....WEBP` header to obtain the raw VP8L chunk.
         if single_webp.len() <= 12 || &single_webp[0..4] != b"RIFF" {
             return Err(CoreError::Image("unexpected single-frame WebP layout".into()));
         }
@@ -422,6 +485,7 @@ pub fn mux_png_frames_to_animated_webp(
         push_riff_chunk(&mut body, b"ANMF", &anmf);
     }
 
+    check_cancel(cancel)?;
     let mut riff = Vec::with_capacity(8 + body.len());
     riff.extend_from_slice(b"RIFF");
     riff.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -436,7 +500,9 @@ pub fn images_to_pdf(
     inputs: &[PathBuf],
     output: &Path,
     opts: &GroupOptions,
+    cancel: &CancellationToken,
 ) -> Result<()> {
+    check_cancel(cancel)?;
     if inputs.is_empty() {
         return Err(CoreError::Pdf("no input images provided".into()));
     }
@@ -446,8 +512,9 @@ pub fn images_to_pdf(
     let q = quality_to_percent(opts.quality);
 
     for (i, path) in inputs.iter().enumerate() {
+        check_cancel(cancel)?;
         let from_svg = is_svg_path(path);
-        let img = load_image(tools, path, opts)?;
+        let img = load_image(tools, path, opts, cancel)?;
         let img = apply_image_transforms(img, opts, None, from_svg && opts.max_height.is_none());
         let rgb = flatten_white_background(&img);
         let (w, h) = rgb.dimensions();
@@ -490,6 +557,7 @@ pub fn images_to_pdf(
         page_ids.push(Object::Reference(page_id));
     }
 
+    check_cancel(cancel)?;
     let pages = dictionary! {
         "Type" => "Pages",
         "Kids" => page_ids.clone(),
@@ -511,7 +579,8 @@ pub fn images_to_pdf(
 }
 
 /// Merge multiple PDF files into a single multi-page PDF using pure-Rust `lopdf`.
-pub fn merge_pdfs(inputs: &[PathBuf], output: &Path) -> Result<()> {
+pub fn merge_pdfs(inputs: &[PathBuf], output: &Path, cancel: &CancellationToken) -> Result<()> {
+    check_cancel(cancel)?;
     if inputs.is_empty() {
         return Err(CoreError::Pdf("no input PDFs provided".into()));
     }
@@ -522,6 +591,7 @@ pub fn merge_pdfs(inputs: &[PathBuf], output: &Path) -> Result<()> {
     let mut merged = Document::with_version("1.5");
 
     for path in inputs {
+        check_cancel(cancel)?;
         let mut doc = Document::load(path)
             .map_err(|e| CoreError::Pdf(format!("failed to load {}: {e}", path.display())))?;
         doc.renumber_objects_with(max_id);
@@ -601,6 +671,7 @@ pub fn merge_pdfs(inputs: &[PathBuf], output: &Path) -> Result<()> {
         merged.objects.insert(catalog_id, Object::Dictionary(dict));
     }
 
+    check_cancel(cancel)?;
     merged.trailer.set("Root", catalog_id);
     merged.max_id = merged.objects.len() as u32;
     merged.renumber_objects();
@@ -615,9 +686,7 @@ pub fn merge_pdfs(inputs: &[PathBuf], output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Render every page of a PDF to PNG or JPEG images.
-/// Uses native macOS CoreGraphics (`CGPDFDocument`) with zero external binaries on macOS,
-/// and `pdftoppm` fallback on other platforms.
+/// Render every page of a PDF to PNG or JPEG images using atomic non-overwriting page publication.
 pub fn pdf_to_images(
     tools: &ToolPaths,
     input: &Path,
@@ -625,14 +694,17 @@ pub fn pdf_to_images(
     format: &str,
     dpi: u32,
     quality: QualityTier,
+    overwrite: bool,
+    cancel: &CancellationToken,
 ) -> Result<Vec<PathBuf>> {
+    check_cancel(cancel)?;
     std::fs::create_dir_all(output_dir)?;
     let dpi = dpi.clamp(72, 600);
 
     #[cfg(target_os = "macos")]
     {
         let _ = tools;
-        return macos_pdf_to_images(input, output_dir, format, dpi, quality);
+        return macos_pdf_to_images(input, output_dir, format, dpi, quality, overwrite, cancel);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -642,7 +714,7 @@ pub fn pdf_to_images(
                 "pdftoppm (install poppler for PDF-to-image rendering)".into(),
             ));
         };
-        let _ = quality;
+        let _ = (quality, overwrite);
         let flag = if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") {
             "-jpeg"
         } else {
@@ -653,11 +725,14 @@ pub fn pdf_to_images(
             .and_then(|s| s.to_str())
             .unwrap_or("page");
         let prefix = output_dir.join(format!("{stem}_page"));
-        let out = Command::new(pdftoppm)
-            .args([flag, "-r", &dpi.to_string()])
-            .arg(input)
-            .arg(&prefix)
-            .output()?;
+        let args = vec![
+            flag.into(),
+            "-r".into(),
+            dpi.to_string(),
+            input.to_string_lossy().to_string(),
+            prefix.to_string_lossy().to_string(),
+        ];
+        let out = run_command_bounded(pdftoppm, &args, TIMEOUT_ENCODE, Some(cancel))?;
         if !out.status.success() {
             return Err(CoreError::Pdf(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -684,6 +759,8 @@ fn macos_pdf_to_images(
     format: &str,
     dpi: u32,
     quality: QualityTier,
+    overwrite: bool,
+    cancel: &CancellationToken,
 ) -> Result<Vec<PathBuf>> {
     use std::ffi::c_void;
     use std::os::unix::ffi::OsStrExt;
@@ -741,14 +818,11 @@ fn macos_pdf_to_images(
 
     let abs = std::fs::canonicalize(input)?;
     let path_bytes = abs.as_os_str().as_bytes();
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("page");
     let is_jpeg = format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg");
     let ext = if is_jpeg { "jpg" } else { "png" };
     let scale = (dpi as f64) / 72.0;
     let q = quality_to_percent(quality);
+    let dest = OutputDestination::Directory(output_dir.to_path_buf());
 
     // Safety: all CoreFoundation / CoreGraphics objects are null-checked and released before exit.
     unsafe {
@@ -778,13 +852,18 @@ fn macos_pdf_to_images(
 
         let color_space = CGColorSpaceCreateDeviceRGB();
         let mut outputs = Vec::with_capacity(count);
+        let mut failed: Option<CoreError> = None;
 
         for page_num in 1..=count {
+            if cancel.is_cancelled() {
+                failed = Some(CoreError::Cancelled);
+                break;
+            }
             let page = CGPDFDocumentGetPage(doc, page_num);
             if page.is_null() {
                 continue;
             }
-            let rect = CGPDFPageGetBoxRect(page, 0 /* kCGPDFMediaBox */);
+            let rect = CGPDFPageGetBoxRect(page, 0);
             let px_w = ((rect.size.width * scale).round() as usize).max(1);
             let px_h = ((rect.size.height * scale).round() as usize).max(1);
             let mut rgba = vec![255u8; px_w * px_h * 4];
@@ -805,26 +884,56 @@ fn macos_pdf_to_images(
             CGContextDrawPDFPage(ctx, page);
             CFRelease(ctx);
 
-            let out_path = output_dir.join(format!("{stem}_page_{page_num:03}.{ext}"));
-            let img = image::RgbaImage::from_raw(px_w as u32, px_h as u32, rgba)
-                .ok_or_else(|| CoreError::Image("invalid RGBA buffer from PDF render".into()))?;
-            let dyn_img = DynamicImage::ImageRgba8(img);
-            if is_jpeg {
-                let rgb = dyn_img.to_rgb8();
-                let mut f = std::fs::File::create(&out_path)?;
-                JpegEncoder::new_with_quality(&mut f, q)
-                    .encode_image(&rgb)
-                    .map_err(|e| CoreError::Image(e.to_string()))?;
+            let hint = format!("page_{page_num:03}");
+            let reservation = match OutputReservation::reserve(input, ext, &dest, overwrite, Some(&hint)) {
+                Ok(r) => r,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
+            let img = match image::RgbaImage::from_raw(px_w as u32, px_h as u32, rgba) {
+                Some(im) => DynamicImage::ImageRgba8(im),
+                None => {
+                    failed = Some(CoreError::Image("invalid RGBA buffer from PDF render".into()));
+                    break;
+                }
+            };
+            let write_res = if is_jpeg {
+                let rgb = img.to_rgb8();
+                std::fs::File::create(reservation.temp_path())
+                    .map_err(CoreError::Io)
+                    .and_then(|mut f| {
+                        JpegEncoder::new_with_quality(&mut f, q)
+                            .encode_image(&rgb)
+                            .map_err(|e| CoreError::Image(e.to_string()))
+                    })
             } else {
-                dyn_img
-                    .save_with_format(&out_path, ImageFormat::Png)
-                    .map_err(|e| CoreError::Image(e.to_string()))?;
+                img.save_with_format(reservation.temp_path(), ImageFormat::Png)
+                    .map_err(|e| CoreError::Image(e.to_string()))
+            };
+            if let Err(e) = write_res {
+                failed = Some(e);
+                break;
             }
-            outputs.push(out_path);
+            match reservation.commit() {
+                Ok(final_p) => outputs.push(final_p),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
         }
 
         CFRelease(color_space);
         CFRelease(doc);
+
+        if let Some(err) = failed {
+            for p in &outputs {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
         Ok(outputs)
     }
 }
