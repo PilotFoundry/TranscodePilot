@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+APP="${1:-$ROOT/apps/desktop/src-tauri/target/release/bundle/macos/TranscodePilot.app}"
+PLIST="$APP/Contents/Info.plist"
+
+"$ROOT/scripts/verify-release" "$APP"
+
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+ARCH="$(uname -m)"
+OUT_DIR="$ROOT/.build/release"
+ZIP_NAME="TranscodePilot-${VERSION}-${ARCH}.zip"
+ZIP_PATH="$OUT_DIR/$ZIP_NAME"
+SHA_PATH="$ZIP_PATH.sha256"
+
+mkdir -p "$OUT_DIR"
+rm -f "$ZIP_PATH" "$SHA_PATH"
+
+echo "==> Packaging $ZIP_NAME"
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_PATH"
+(cd "$OUT_DIR" && shasum -a 256 "$ZIP_NAME" > "$ZIP_NAME.sha256" && shasum -a 256 -c "$ZIP_NAME.sha256")
+
+ls -lh "$ZIP_PATH" "$SHA_PATH"
+echo "PACKAGE_RELEASE_OK"
