@@ -35,6 +35,29 @@
   Image frames, lossless single-track export, Multi-Preset concurrent fan-out,
   and local metadata editing (`lofty` with FFmpeg fallback).
 
+### Safety, Reliability & UX (`P0` / `P1` hardening)
+
+- **Atomic cross-filesystem output publication:** `O_CREAT | O_EXCL` slot
+  reservation + sibling `.tp-tmp-<uuid>.<ext>` + atomic `rename()`, verified on
+  both APFS and real mounted macOS ExFAT volumes with concurrent duplicate stems.
+- **Engine hardening & full cancellation:** `-protocol_whitelist file,pipe`,
+  64 MiB probe / 100 s analyze limits, bounded command timeouts, startup cleanup
+  of stale >24 h temp files, end-to-end `CancellationToken` across Video/Audio/
+  Image/SVG/PDF/Animated WebP, atomic double-run queue guard, close confirmation
+  while converting, and 5 s bounded shutdown wait.
+- **Fidelity & workflow:** bitmap EXIF orientation auto-apply, 80 MP input / 40 MP
+  output memory guards, per-item & per-group Reconvert/Retry, local `settings.toml`
+  persistence, safe-copy default (`*_tagged`) in Metadata Editor with explicit
+  in-place opt-in, shell-quoted custom FFmpeg arg parsing, and History local
+  timestamps with output file existence verification.
+- **UI, Accessibility & macOS integration:** incremental progress DOM patching
+  (preserves input focus during conversion), WCAG 2.1 AA contrast tokens (`>= 4.5:1`),
+  full ARIA tablist/tabpanel/progressbar/live-region semantics with 0 unlabeled AX
+  controls, single-row 880×580 topbar, media-kind-specific Options/Edit dialogs,
+  native macOS `File` / `Help` menus, `Info.plist` localizations & file associations,
+  Finder "Open With" (`RunEvent::Opened`), ad-hoc `codesign --verify --deep --strict`,
+  and `make verify` / `make package` (ZIP + SHA-256).
+
 ### App & open-source hygiene
 
 - Preserves TranscodePilot's four UI locales (English, 简体中文, 繁體中文, 日本語),

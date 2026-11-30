@@ -2,7 +2,9 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{Emitter, State};
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use transcodepilot_core::{
@@ -533,6 +535,7 @@ pub fn run() {
     let q_for_events = queue.clone();
     let q_for_close = queue.clone();
     let q_for_exit = queue.clone();
+    let q_for_open = queue.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -552,6 +555,63 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            let app_menu = SubmenuBuilder::new(app, "TranscodePilot")
+                .about(None)
+                .separator()
+                .services()
+                .separator()
+                .hide()
+                .hide_others()
+                .show_all()
+                .separator()
+                .quit()
+                .build()?;
+
+            let add_files_item = MenuItemBuilder::with_id("menu-add-files", "Add Files…")
+                .accelerator("CmdOrCtrl+O")
+                .build(app)?;
+            let clear_done_item = MenuItemBuilder::with_id("menu-clear-finished", "Clear Completed")
+                .accelerator("CmdOrCtrl+K")
+                .build(app)?;
+            let file_menu = SubmenuBuilder::new(app, "File")
+                .item(&add_files_item)
+                .item(&clear_done_item)
+                .separator()
+                .close_window()
+                .build()?;
+
+            let edit_menu = SubmenuBuilder::new(app, "Edit")
+                .undo()
+                .redo()
+                .separator()
+                .cut()
+                .copy()
+                .paste()
+                .select_all()
+                .build()?;
+
+            let window_menu = SubmenuBuilder::new(app, "Window")
+                .minimize()
+                .maximize()
+                .separator()
+                .close_window()
+                .build()?;
+
+            let help_faq_item =
+                MenuItemBuilder::with_id("menu-help", "TranscodePilot Help").build(app)?;
+            let help_github_item =
+                MenuItemBuilder::with_id("menu-github", "GitHub Repository").build(app)?;
+            let help_menu = SubmenuBuilder::new(app, "Help")
+                .item(&help_faq_item)
+                .item(&help_github_item)
+                .build()?;
+
+            let _ = PredefinedMenuItem::separator(app);
+            let menu = MenuBuilder::new(app)
+                .items(&[&app_menu, &file_menu, &edit_menu, &window_menu, &help_menu])
+                .build()?;
+            app.set_menu(menu)?;
+
             let handle = app.handle().clone();
             let mut rx = q_for_events.subscribe();
             tauri::async_runtime::spawn(async move {
@@ -560,6 +620,27 @@ pub fn run() {
                 }
             });
             Ok(())
+        })
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "menu-add-files" => {
+                let _ = app.emit("menu-add-files", ());
+            }
+            "menu-clear-finished" => {
+                let _ = app.emit("menu-clear-finished", ());
+            }
+            "menu-help" => {
+                let _ = app.opener().open_url(
+                    "https://github.com/PilotFoundry/TranscodePilot/blob/main/FAQ.md",
+                    None::<&str>,
+                );
+            }
+            "menu-github" => {
+                let _ = app.opener().open_url(
+                    "https://github.com/PilotFoundry/TranscodePilot",
+                    None::<&str>,
+                );
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_system_info,
@@ -597,7 +678,23 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error building TranscodePilot desktop app")
-        .run(move |_app, event| {
+        .run(move |app, event| {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if let tauri::RunEvent::Opened { urls } = &event {
+                let paths: Vec<PathBuf> = urls
+                    .iter()
+                    .filter_map(|u| u.to_file_path().ok())
+                    .collect();
+                if !paths.is_empty() {
+                    let q = q_for_open.clone();
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Ok(groups) = q.add_files(&paths, None, false).await {
+                            let _ = handle.emit("queue-updated", groups);
+                        }
+                    });
+                }
+            }
             if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
                 let _ = tauri::async_runtime::block_on(
                     q_for_exit.cancel_all_and_wait(Duration::from_secs(5)),

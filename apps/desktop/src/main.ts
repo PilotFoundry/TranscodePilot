@@ -99,6 +99,45 @@ const state: AppStore = {
 
 const t = () => dict(state.locale);
 
+function appIconSvg(cls: string, gradId: string): string {
+  return `<svg class="${cls}" viewBox="0 0 1024 1024" aria-hidden="true" focusable="false">
+    <defs>
+      <linearGradient id="${gradId}" x1="128" y1="104" x2="896" y2="936" gradientUnits="userSpaceOnUse">
+        <stop offset="0" stop-color="#2F6A59"/>
+        <stop offset="1" stop-color="#0B2B24"/>
+      </linearGradient>
+    </defs>
+    <rect x="96" y="96" width="832" height="832" rx="196" fill="url(#${gradId})"/>
+    <g fill="none" stroke-width="84" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M260 650 H640" stroke="#F3ECDD"/>
+      <path d="M640 566 L752 650 L640 734" stroke="#FF9F0A"/>
+      <path d="M764 374 H384" stroke="#F3ECDD"/>
+      <path d="M384 290 L272 374 L384 458" stroke="#F3ECDD"/>
+    </g>
+  </svg>`;
+}
+
+function groupTitle(kind: ConversionGroup["kind"]): string {
+  const s = t();
+  switch (kind) {
+    case "video":
+      return s.groupVideo;
+    case "audio":
+      return s.groupAudio;
+    case "image":
+      return s.groupImage;
+    case "pdf":
+      return s.groupPdf;
+    default:
+      return s.groupFiles;
+  }
+}
+
+function fmtItemCount(n: number): string {
+  const s = t();
+  return `${n} ${n === 1 ? s.itemSingular : s.itemsCount}`;
+}
+
 let toastTimer: number | null = null;
 function showToast(msg: string) {
   let el = document.getElementById("toast-live");
@@ -225,39 +264,42 @@ function renderTopbar(): string {
   const vtOk = hw && (hw.h264_videotoolbox || hw.hevc_videotoolbox);
   const atOk = hw?.aac_audiotoolbox;
   const hwBadge = state.sys?.startup_error
-    ? `<span class="badge b-red">${esc(s.hwMissing)}</span>`
+    ? `<span class="badge b-red hw-badge">${esc(s.hwMissing)}</span>`
     : vtOk
-      ? `<span class="badge b-green">${esc(s.hwVideoToolbox)}</span>`
+      ? `<span class="badge b-green hw-badge">${esc(s.hwVideoToolbox)}</span>`
       : atOk
-        ? `<span class="badge b-blue">${esc(s.hwAudioToolbox)}</span>`
-        : `<span class="badge b-amber">${esc(s.hwSoftware)}</span>`;
+        ? `<span class="badge b-blue hw-badge">${esc(s.hwAudioToolbox)}</span>`
+        : `<span class="badge b-amber hw-badge">${esc(s.hwSoftware)}</span>`;
 
   const conc = state.sys?.max_concurrency ?? 4;
   const totalItems = state.groups.reduce((a, g) => a + g.items.length, 0);
+  const tabs: [TabId, string][] = [
+    ["queue", `${s.tabQueue} (${totalItems})`],
+    ["tools", `${s.tabTools} (6)`],
+    ["presets", `${s.tabPresets} (${state.presets.length})`],
+    ["history", `${s.tabHistory} (${state.history.length})`],
+  ];
 
   return `
     <header class="topbar">
       <div class="brand-row">
+        ${appIconSvg("brand-mark", "tp-top-bg")}
         <span class="brand-title">${esc(s.appName)}</span>
         ${hwBadge}
       </div>
-      <nav class="tabs" role="tablist">
-        <button class="tab ${state.tab === "queue" ? "active" : ""}" data-tab="queue">${esc(s.tabQueue)} (${totalItems})</button>
-        <button class="tab ${state.tab === "tools" ? "active" : ""}" data-tab="tools">${esc(s.tabTools)} (6)</button>
-        <button class="tab ${state.tab === "presets" ? "active" : ""}" data-tab="presets">${esc(s.tabPresets)} (${state.presets.length})</button>
-        <button class="tab ${state.tab === "history" ? "active" : ""}" data-tab="history">${esc(s.tabHistory)} (${state.history.length})</button>
+      <nav class="tabs" role="tablist" aria-label="${esc(s.labelNavigation)}">
+        ${tabs
+          .map(
+            ([id, label]) =>
+              `<button class="tab ${state.tab === id ? "active" : ""}" role="tab" id="tab-${id}" aria-selected="${state.tab === id ? "true" : "false"}" aria-controls="panel-${id}" data-tab="${id}">${esc(label)}</button>`
+          )
+          .join("")}
       </nav>
       <div class="toolbar-actions">
-        <select id="locale-sel" aria-label="Language">
+        <select id="locale-sel" aria-label="${esc(s.labelLanguage)}">
           ${LOCALES.map((l) => `<option value="${l.id}" ${l.id === state.locale ? "selected" : ""}>${esc(l.label)}</option>`).join("")}
         </select>
-        <label class="field inline">
-          ${esc(s.concurrency)}
-          <select id="concurrency-sel">
-            ${[1, 2, 3, 4, 6, 8].map((n) => `<option value="${n}" ${n === conc ? "selected" : ""}>${n}</option>`).join("")}
-          </select>
-        </label>
-        <button class="btn" id="btn-settings" title="${esc(s.settingsBtn)}" aria-label="${esc(s.settingsBtn)}">⚙</button>
+        <button class="btn" id="btn-settings" title="${esc(s.settingsBtn)} (${conc})" aria-label="${esc(s.settingsBtn)}">⚙</button>
         <button class="btn" id="btn-add-files">${esc(s.addFiles)}</button>
         <button class="btn primary" id="btn-start-all">${esc(s.convertAll)}</button>
         <button class="btn danger" id="btn-cancel-all">${esc(s.stopAll)}</button>
@@ -270,65 +312,97 @@ function renderGroupOptions(g: ConversionGroup): string {
   const s = t();
   const o = g.options;
   const destLabel = o.destination.type === "same_as_source" ? s.sameAsSource : o.destination.path;
+  const isVideo = g.kind === "video";
+  const isAudio = g.kind === "audio";
+  const isImage = g.kind === "image";
+  const isPdf = g.kind === "pdf";
+  const hasSvg = isImage && g.items.some((it) => it.media.format_name === "svg");
+  const showSpatial = isVideo || isImage;
+  const showAudioGain = isVideo || isAudio;
+
   return `
     <div class="group-options-drawer" data-group-opts="${esc(g.id)}">
-      <label class="field">
-        ${esc(s.maxWidth)}
-        <input type="number" min="0" max="16384" placeholder="${esc(s.keepOriginal)}" value="${o.max_width ?? ""}" data-opt="max_width" data-gid="${esc(g.id)}" />
-      </label>
-      <label class="field">
-        ${esc(s.maxHeight)}
-        <input type="number" min="0" max="16384" placeholder="${esc(s.keepOriginal)}" value="${o.max_height ?? ""}" data-opt="max_height" data-gid="${esc(g.id)}" />
-      </label>
-      <label class="field">
-        ${esc(s.rotate)}
-        <select data-opt="rotate" data-gid="${esc(g.id)}">
-          ${(
-            [
-              ["none", s.rotNone],
-              ["cw90", s.rotCw90],
-              ["cw180", s.rotCw180],
-              ["ccw90", s.rotCcw90],
-            ] as [Rotate, string][]
-          )
-            .map(([v, l]) => `<option value="${v}" ${o.rotate === v ? "selected" : ""}>${esc(l)}</option>`)
-            .join("")}
-        </select>
-      </label>
-      <label class="field">
-        ${esc(s.flip)}
-        <select data-opt="flip" data-gid="${esc(g.id)}">
-          ${(
-            [
-              ["none", s.flipNone],
-              ["horizontal", s.flipH],
-              ["vertical", s.flipV],
-            ] as [Flip, string][]
-          )
-            .map(([v, l]) => `<option value="${v}" ${o.flip === v ? "selected" : ""}>${esc(l)}</option>`)
-            .join("")}
-        </select>
-      </label>
-      <label class="field">
-        ${esc(s.volumeGain)} (${o.volume_db.toFixed(1)} dB)
-        <input type="range" min="-20" max="20" step="0.5" value="${o.volume_db}" data-opt="volume_db" data-gid="${esc(g.id)}" />
-      </label>
-      <label class="field">
-        ${esc(s.targetSize)}
-        <input type="number" min="0" step="0.5" placeholder="${esc(s.autoPlaceholder)}" value="${o.target_size_mb ?? ""}" data-opt="target_size_mb" data-gid="${esc(g.id)}" />
-      </label>
-      <label class="field">
-        ${esc(s.svgScale)}
-        <select data-opt="svg_scale" data-gid="${esc(g.id)}">
-          ${[1, 2, 4]
-            .map((sc) => `<option value="${sc}" ${Math.abs(o.svg_scale - sc) < 0.01 ? "selected" : ""}>${sc}×</option>`)
-            .join("")}
-        </select>
-      </label>
-      <label class="field">
-        ${esc(s.pdfDpi)}
-        <input type="number" min="72" max="600" step="10" value="${o.pdf_dpi}" data-opt="pdf_dpi" data-gid="${esc(g.id)}" />
-      </label>
+      ${
+        showSpatial
+          ? `
+        <label class="field">
+          ${esc(s.maxWidth)}
+          <input type="number" min="0" max="16384" placeholder="${esc(s.keepOriginal)}" value="${o.max_width ?? ""}" data-opt="max_width" data-gid="${esc(g.id)}" />
+        </label>
+        <label class="field">
+          ${esc(s.maxHeight)}
+          <input type="number" min="0" max="16384" placeholder="${esc(s.keepOriginal)}" value="${o.max_height ?? ""}" data-opt="max_height" data-gid="${esc(g.id)}" />
+        </label>
+        <label class="field">
+          ${esc(s.rotate)}
+          <select data-opt="rotate" data-gid="${esc(g.id)}">
+            ${(
+              [
+                ["none", s.rotNone],
+                ["cw90", s.rotCw90],
+                ["cw180", s.rotCw180],
+                ["ccw90", s.rotCcw90],
+              ] as [Rotate, string][]
+            )
+              .map(([v, l]) => `<option value="${v}" ${o.rotate === v ? "selected" : ""}>${esc(l)}</option>`)
+              .join("")}
+          </select>
+        </label>
+        <label class="field">
+          ${esc(s.flip)}
+          <select data-opt="flip" data-gid="${esc(g.id)}">
+            ${(
+              [
+                ["none", s.flipNone],
+                ["horizontal", s.flipH],
+                ["vertical", s.flipV],
+              ] as [Flip, string][]
+            )
+              .map(([v, l]) => `<option value="${v}" ${o.flip === v ? "selected" : ""}>${esc(l)}</option>`)
+              .join("")}
+          </select>
+        </label>
+      `
+          : ""
+      }
+      ${
+        showAudioGain
+          ? `
+        <label class="field">
+          ${esc(s.volumeGain)} (${o.volume_db.toFixed(1)} dB)
+          <input type="range" min="-20" max="20" step="0.5" value="${o.volume_db}" data-opt="volume_db" data-gid="${esc(g.id)}" />
+        </label>
+        <label class="field">
+          ${esc(s.targetSize)}
+          <input type="number" min="0" step="0.5" placeholder="${esc(s.autoPlaceholder)}" value="${o.target_size_mb ?? ""}" data-opt="target_size_mb" data-gid="${esc(g.id)}" />
+        </label>
+      `
+          : ""
+      }
+      ${
+        hasSvg
+          ? `
+        <label class="field">
+          ${esc(s.svgScale)}
+          <select data-opt="svg_scale" data-gid="${esc(g.id)}">
+            ${[1, 2, 4]
+              .map((sc) => `<option value="${sc}" ${Math.abs(o.svg_scale - sc) < 0.01 ? "selected" : ""}>${sc}×</option>`)
+              .join("")}
+          </select>
+        </label>
+      `
+          : ""
+      }
+      ${
+        isPdf
+          ? `
+        <label class="field">
+          ${esc(s.pdfDpi)}
+          <input type="number" min="72" max="600" step="10" value="${o.pdf_dpi}" data-opt="pdf_dpi" data-gid="${esc(g.id)}" />
+        </label>
+      `
+          : ""
+      }
       <div class="field">
         ${esc(s.outputFolder)}
         <div style="display:flex;gap:4px;">
@@ -337,16 +411,22 @@ function renderGroupOptions(g: ConversionGroup): string {
         </div>
       </div>
       ${
-        o.quality === "custom"
+        o.quality === "custom" && (isVideo || isAudio)
           ? `
-        <label class="field">
-          ${esc(s.customVideoKbps)}
-          <input type="number" min="100" placeholder="2500" value="${o.custom_quality?.video_bitrate_kbps ?? ""}" data-custom-q="video_bitrate_kbps" data-gid="${esc(g.id)}" />
-        </label>
-        <label class="field">
-          ${esc(s.customCrf)}
-          <input type="number" min="0" max="51" placeholder="23" value="${o.custom_quality?.crf ?? ""}" data-custom-q="crf" data-gid="${esc(g.id)}" />
-        </label>
+        ${
+          isVideo
+            ? `
+          <label class="field">
+            ${esc(s.customVideoKbps)}
+            <input type="number" min="100" placeholder="2500" value="${o.custom_quality?.video_bitrate_kbps ?? ""}" data-custom-q="video_bitrate_kbps" data-gid="${esc(g.id)}" />
+          </label>
+          <label class="field">
+            ${esc(s.customCrf)}
+            <input type="number" min="0" max="51" placeholder="23" value="${o.custom_quality?.crf ?? ""}" data-custom-q="crf" data-gid="${esc(g.id)}" />
+          </label>
+        `
+            : ""
+        }
         <label class="field">
           ${esc(s.customAudioKbps)}
           <input type="number" min="32" max="512" placeholder="192" value="${o.custom_quality?.audio_bitrate_kbps ?? ""}" data-custom-q="audio_bitrate_kbps" data-gid="${esc(g.id)}" />
@@ -354,9 +434,21 @@ function renderGroupOptions(g: ConversionGroup): string {
       `
           : ""
       }
-      <label class="field inline"><input type="checkbox" ${o.stitch ? "checked" : ""} data-opt-bool="stitch" data-gid="${esc(g.id)}" /> ${esc(s.stitchOption)}</label>
-      <label class="field inline"><input type="checkbox" ${o.prefer_hw_accel ? "checked" : ""} data-opt-bool="prefer_hw_accel" data-gid="${esc(g.id)}" /> ${esc(s.preferHw)}</label>
-      <label class="field inline"><input type="checkbox" ${o.white_background ? "checked" : ""} data-opt-bool="white_background" data-gid="${esc(g.id)}" /> ${esc(s.whiteBg)}</label>
+      ${
+        !isPdf
+          ? `<label class="field inline"><input type="checkbox" ${o.stitch ? "checked" : ""} data-opt-bool="stitch" data-gid="${esc(g.id)}" /> ${esc(s.stitchOption)}</label>`
+          : ""
+      }
+      ${
+        showAudioGain
+          ? `<label class="field inline"><input type="checkbox" ${o.prefer_hw_accel ? "checked" : ""} data-opt-bool="prefer_hw_accel" data-gid="${esc(g.id)}" /> ${esc(s.preferHw)}</label>`
+          : ""
+      }
+      ${
+        isImage
+          ? `<label class="field inline"><input type="checkbox" ${o.white_background ? "checked" : ""} data-opt-bool="white_background" data-gid="${esc(g.id)}" /> ${esc(s.whiteBg)}</label>`
+          : ""
+      }
     </div>
   `;
 }
@@ -403,6 +495,15 @@ function renderItemCard(g: ConversionGroup, it: QueueItem): string {
     it.overrides.subtitles.mode === "burn_in" ? s.burnSubTag : "",
   ].filter(Boolean);
 
+  const editLabel =
+    g.kind === "video"
+      ? s.editItemBtn
+      : g.kind === "audio"
+        ? s.editAudioBtn
+        : g.kind === "image"
+          ? s.editImageBtn
+          : null;
+
   return `
     <div class="item-card" data-item-card="${esc(it.id)}" data-gid="${esc(g.id)}">
       <div class="item-top">
@@ -410,12 +511,16 @@ function renderItemCard(g: ConversionGroup, it: QueueItem): string {
         <span class="badge ${badge.cls}" data-item-badge>${esc(badge.text)}</span>
       </div>
       <div class="item-meta">${esc(metaParts.join(" · "))}${ovTags.length ? " · [" + esc(ovTags.join("/")) + "]" : ""}</div>
-      <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}" data-item-track>
+      <div class="progress-track" role="progressbar" aria-label="${esc(m.file_name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}" data-item-track>
         <div class="progress-fill ${fillCls}" data-item-bar style="width:${pct}%"></div>
       </div>
-      ${it.error ? `<div style="color:var(--red);font-size:11.5px;word-break:break-word;">${esc(it.error)}</div>` : ""}
+      ${it.error ? `<div style="color:var(--red);font-size:11.5px;overflow-wrap:anywhere;">${esc(it.error)}</div>` : ""}
       <div class="item-actions">
-        <button class="btn sm" data-edit-item="${esc(it.id)}" data-gid="${esc(g.id)}">${esc(s.editItemBtn)}</button>
+        ${
+          editLabel
+            ? `<button class="btn sm" data-edit-item="${esc(it.id)}" data-gid="${esc(g.id)}">${esc(editLabel)}</button>`
+            : ""
+        }
         ${
           it.status === "running"
             ? `<button class="btn sm danger" data-cancel-item="${esc(it.id)}">${esc(s.cancelBtn)}</button>`
@@ -454,6 +559,7 @@ function renderQueueTab(): string {
   if (state.groups.length === 0) {
     return `
       <div class="empty-dropzone">
+        ${appIconSvg("empty-brand-mark", "tp-empty-bg")}
         <h2>${esc(s.emptyTitle)}</h2>
         <p>${esc(s.emptyDesc)}</p>
         <button class="btn primary" id="empty-add-btn">${esc(s.emptyBtn)}</button>
@@ -479,12 +585,12 @@ function renderQueueTab(): string {
         <section class="group-card">
           <div class="group-header">
             <div style="display:flex;align-items:center;gap:8px;">
-              <strong>${esc(g.name)}</strong>
-              <span class="badge b-gray">${g.items.length} ${esc(s.itemsCount)}</span>
+              <strong>${esc(groupTitle(g.kind))}</strong>
+              <span class="badge b-gray">${esc(fmtItemCount(g.items.length))}</span>
               ${g.options.stitch ? `<span class="badge b-blue">${esc(s.stitchBadge)}</span>` : ""}
             </div>
             <div class="group-controls">
-              <select data-group-preset="${esc(g.id)}">
+              <select data-group-preset="${esc(g.id)}" aria-label="${esc(s.labelPreset)}">
                 ${presets
                   .map(
                     (p) =>
@@ -492,7 +598,7 @@ function renderQueueTab(): string {
                   )
                   .join("")}
               </select>
-              <select data-group-quality="${esc(g.id)}">
+              <select data-group-quality="${esc(g.id)}" aria-label="${esc(s.labelQuality)}">
                 ${(
                   [
                     ["low", "Low"],
@@ -566,8 +672,8 @@ function renderToolsTab(): string {
         <p>${esc(s.tool3Desc)}</p>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
           <button class="btn sm" id="tool-v2i-pick">${esc(s.pickVideo)}</button>
-          <input type="number" id="tool-v2i-fps" value="${esc(state.toolV2iFps)}" min="0.1" step="0.5" style="width:72px;" />
-          <select id="tool-v2i-fmt">
+          <input type="number" id="tool-v2i-fps" aria-label="${esc(s.labelFps)}" value="${esc(state.toolV2iFps)}" min="0.1" step="0.5" style="width:72px;" />
+          <select id="tool-v2i-fmt" aria-label="${esc(s.labelFrameFormat)}">
             <option value="png" ${state.toolV2iFmt === "png" ? "selected" : ""}>PNG</option>
             <option value="jpg" ${state.toolV2iFmt === "jpg" ? "selected" : ""}>JPEG</option>
           </select>
@@ -604,7 +710,7 @@ function renderToolsTab(): string {
         <p>${esc(s.tool5Desc)}</p>
         <button class="btn sm" id="tool-multi-pick">${esc(s.pickSourceFile)}</button>
         <div class="item-meta">${esc(state.toolMultiInput || s.notSelected)}</div>
-        <div style="display:flex;flex-wrap:wrap;gap:6px;max-height:92px;overflow-y:auto;">
+        <div class="multi-preset-list">
           ${state.presets
             .filter((p) => ["video", "audio", "animation", "image"].includes(p.kind))
             .map(
@@ -734,34 +840,61 @@ function openItemEditModal(groupId: string, itemId: string) {
   const c = it.overrides.crop;
   const tr = it.overrides.trim;
   const sub = it.overrides.subtitles;
+  const showCrop = g.kind === "video" || g.kind === "image";
+  const showTrim = g.kind === "video" || g.kind === "audio";
+  const showSubs = g.kind === "video";
   dlg.innerHTML = `
     <h3>${esc(s.modalTitle)} · ${esc(it.media.file_name)}</h3>
     <div class="modal-grid">
-      <label class="field">${esc(s.cropX)}<input type="number" id="ed-cx" min="0" value="${c?.x ?? ""}" placeholder="${esc(s.cropPlaceholder)}" /></label>
-      <label class="field">${esc(s.cropY)}<input type="number" id="ed-cy" min="0" value="${c?.y ?? ""}" /></label>
-      <label class="field">${esc(s.cropW)}<input type="number" id="ed-cw" min="0" value="${c?.width ?? ""}" /></label>
-      <label class="field">${esc(s.cropH)}<input type="number" id="ed-ch" min="0" value="${c?.height ?? ""}" /></label>
-      <label class="field">${esc(s.trimStart)}<input type="number" id="ed-ts" min="0" step="0.1" value="${tr?.start_secs ?? ""}" placeholder="0" /></label>
-      <label class="field">${esc(s.trimEnd)}<input type="number" id="ed-te" min="0" step="0.1" value="${tr?.end_secs ?? ""}" placeholder="${esc(s.trimEndPlaceholder)}" /></label>
-      <label class="field">
-        ${esc(s.subMode)}
-        <select id="ed-sub-mode">
-          <option value="auto_soft" ${sub.mode === "auto_soft" ? "selected" : ""}>${esc(s.subAutoSoft)}</option>
-          <option value="burn_in" ${sub.mode === "burn_in" ? "selected" : ""}>${esc(s.subBurnIn)}</option>
-          <option value="disable" ${sub.mode === "disable" ? "selected" : ""}>${esc(s.subDisable)}</option>
-        </select>
-      </label>
-      <label class="field">${esc(s.subLang)}<input type="text" id="ed-sub-lang" value="${esc(sub.language)}" placeholder="eng / zho" /></label>
+      ${
+        showCrop
+          ? `
+        <label class="field">${esc(s.cropX)}<input type="number" id="ed-cx" min="0" value="${c?.x ?? ""}" placeholder="${esc(s.cropPlaceholder)}" /></label>
+        <label class="field">${esc(s.cropY)}<input type="number" id="ed-cy" min="0" value="${c?.y ?? ""}" /></label>
+        <label class="field">${esc(s.cropW)}<input type="number" id="ed-cw" min="0" value="${c?.width ?? ""}" /></label>
+        <label class="field">${esc(s.cropH)}<input type="number" id="ed-ch" min="0" value="${c?.height ?? ""}" /></label>
+      `
+          : ""
+      }
+      ${
+        showTrim
+          ? `
+        <label class="field">${esc(s.trimStart)}<input type="number" id="ed-ts" min="0" step="0.1" value="${tr?.start_secs ?? ""}" placeholder="0" /></label>
+        <label class="field">${esc(s.trimEnd)}<input type="number" id="ed-te" min="0" step="0.1" value="${tr?.end_secs ?? ""}" placeholder="${esc(s.trimEndPlaceholder)}" /></label>
+      `
+          : ""
+      }
+      ${
+        showSubs
+          ? `
+        <label class="field">
+          ${esc(s.subMode)}
+          <select id="ed-sub-mode">
+            <option value="auto_soft" ${sub.mode === "auto_soft" ? "selected" : ""}>${esc(s.subAutoSoft)}</option>
+            <option value="burn_in" ${sub.mode === "burn_in" ? "selected" : ""}>${esc(s.subBurnIn)}</option>
+            <option value="disable" ${sub.mode === "disable" ? "selected" : ""}>${esc(s.subDisable)}</option>
+          </select>
+        </label>
+        <label class="field">${esc(s.subLang)}<input type="text" id="ed-sub-lang" value="${esc(sub.language)}" placeholder="eng / zho" /></label>
+      `
+          : ""
+      }
     </div>
-    <label class="field">
-      ${esc(s.subPath)}
-      <div style="display:flex;gap:6px;">
-        <input type="text" id="ed-sub-path" value="${esc(sub.external_path ?? it.media.external_subtitles[0]?.path ?? "")}" />
-        <button type="button" class="btn sm" id="ed-pick-sub">${esc(s.browse)}</button>
-      </div>
-    </label>
     ${
-      it.media.audio_tracks.length > 1
+      showSubs
+        ? `
+      <label class="field">
+        ${esc(s.subPath)}
+        <div style="display:flex;gap:6px;">
+          <input type="text" id="ed-sub-path" value="${esc(sub.external_path ?? it.media.external_subtitles[0]?.path ?? "")}" />
+          <button type="button" class="btn sm" id="ed-pick-sub">${esc(s.browse)}</button>
+        </div>
+      </label>
+    `
+        : ""
+    }
+    ${
+      showSubs && it.media.audio_tracks.length > 1
         ? `<label class="field" style="margin-top:8px;">${esc(s.audioTrack)}
             <select id="ed-aud">
               <option value="">${esc(s.defaultAudioTrack)}</option>
@@ -786,24 +919,31 @@ function openItemEditModal(groupId: string, itemId: string) {
   dlg.querySelector("#ed-pick-sub")?.addEventListener("click", async () => {
     const picked = await api.pickFiles(false, [{ name: "Subtitles", extensions: ["srt", "ass", "ssa", "vtt"] }]);
     if (picked[0]) {
-      (dlg.querySelector("#ed-sub-path") as HTMLInputElement).value = picked[0];
+      const inp = dlg.querySelector("#ed-sub-path") as HTMLInputElement | null;
+      if (inp) inp.value = picked[0];
     }
   });
   dlg.querySelector("#ed-cancel")?.addEventListener("click", () => dlg.close());
   dlg.querySelector("#ed-save")?.addEventListener("click", async () => {
     const num = (id: string) => {
-      const v = (dlg.querySelector(id) as HTMLInputElement)?.value.trim();
+      const v = (dlg.querySelector(id) as HTMLInputElement | null)?.value.trim();
       return v ? Number(v) : null;
     };
-    const cw = num("#ed-cw");
-    const ch = num("#ed-ch");
+    const cw = showCrop ? num("#ed-cw") : null;
+    const ch = showCrop ? num("#ed-ch") : null;
     const crop = cw && ch ? { x: num("#ed-cx") ?? 0, y: num("#ed-cy") ?? 0, width: cw, height: ch } : null;
-    const ts = num("#ed-ts");
-    const te = num("#ed-te");
+    const ts = showTrim ? num("#ed-ts") : null;
+    const te = showTrim ? num("#ed-te") : null;
     const trim = ts !== null || te !== null ? { start_secs: ts ?? 0, end_secs: te } : null;
-    const subPath = (dlg.querySelector("#ed-sub-path") as HTMLInputElement).value.trim() || null;
-    const subLang = (dlg.querySelector("#ed-sub-lang") as HTMLInputElement).value.trim() || null;
-    const subMode = (dlg.querySelector("#ed-sub-mode") as HTMLSelectElement).value as SubtitleMode;
+    const subPath = showSubs
+      ? (dlg.querySelector("#ed-sub-path") as HTMLInputElement | null)?.value.trim() || null
+      : sub.external_path;
+    const subLang = showSubs
+      ? (dlg.querySelector("#ed-sub-lang") as HTMLInputElement | null)?.value.trim() || null
+      : sub.language;
+    const subMode = showSubs
+      ? (((dlg.querySelector("#ed-sub-mode") as HTMLSelectElement | null)?.value as SubtitleMode) ?? sub.mode)
+      : sub.mode;
     const audVal = (dlg.querySelector("#ed-aud") as HTMLSelectElement | null)?.value;
 
     try {
@@ -1040,13 +1180,22 @@ function bindEvents() {
     };
   }
 
-  document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
+  const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-tab]"));
+  tabButtons.forEach((btn, idx) => {
     btn.onclick = async () => {
       state.tab = btn.dataset.tab as TabId;
       if (state.tab === "history") {
         state.history = await api.listHistory(100);
       }
       render();
+    };
+    btn.onkeydown = (e) => {
+      if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : tabButtons.length - 1)) % tabButtons.length;
+        tabButtons[nextIdx]?.focus();
+        tabButtons[nextIdx]?.click();
+      }
     };
   });
 
@@ -1471,17 +1620,26 @@ function render() {
           ? renderPresetsTab()
           : renderHistoryTab();
 
+  const hw = state.sys?.capabilities;
+  const hwLabel = state.sys?.startup_error
+    ? s.hwMissing
+    : hw && (hw.h264_videotoolbox || hw.hevc_videotoolbox)
+      ? s.hwVideoToolbox
+      : hw?.aac_audiotoolbox
+        ? s.hwAudioToolbox
+        : s.hwSoftware;
   const rsvgBadge = state.sys?.capabilities.rsvg_version
     ? `librsvg: ${state.sys.capabilities.rsvg_version}`
     : "librsvg: missing";
+  const conc = state.sys?.max_concurrency ?? 4;
 
   app.innerHTML = `
     <div class="shell">
       ${renderTopbar()}
-      <main class="content">${body}</main>
+      <main class="content" role="tabpanel" id="panel-${state.tab}" aria-labelledby="tab-${state.tab}">${body}</main>
       <footer class="trust-footer">
         <span>${esc(s.trustFooter)}</span>
-        <span>${esc(rsvgBadge)}</span>
+        <span>${esc(hwLabel)} · ${esc(s.concurrency)}: ${conc} · ${esc(rsvgBadge)}</span>
       </footer>
     </div>
     <div class="drop-overlay" id="drop-overlay">
@@ -1541,6 +1699,16 @@ async function bootstrap() {
 
   await api.onCloseBlocked((activeCount) => {
     openCloseConfirmDialog(activeCount);
+  });
+
+  await api.onMenuAddFiles(async () => {
+    const paths = await api.pickFiles(true);
+    await handleAddPaths(paths);
+  });
+
+  await api.onMenuClearFinished(async () => {
+    state.groups = await api.clearFinished();
+    render();
   });
 
   await api.onNativeDrop(

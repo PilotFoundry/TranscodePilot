@@ -23,7 +23,10 @@ BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
 BUNDLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$PLIST")"
 SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
 BUILD_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+MIN_SYS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$PLIST")"
 ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$PLIST")"
+LOC_COUNT="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleLocalizations' "$PLIST" | grep -cE '^\s+(en|zh-Hans|zh-Hant|ja)$' || true)"
+DOC_TYPES="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:CFBundleTypeExtensions' "$PLIST" | grep -c 'mkv' || true)"
 
 if [ "$BUNDLE_ID" != "io.github.PilotFoundry.TranscodePilot" ]; then
   echo "ERROR: Unexpected CFBundleIdentifier: $BUNDLE_ID" >&2
@@ -37,11 +40,19 @@ if [ -z "$SHORT_VER" ] || [ -z "$BUILD_VER" ]; then
   echo "ERROR: Missing version strings in Info.plist" >&2
   exit 1
 fi
+if [ "$LOC_COUNT" -lt 4 ]; then
+  echo "ERROR: Expected 4 CFBundleLocalizations in Info.plist, found $LOC_COUNT" >&2
+  exit 1
+fi
+if [ "$DOC_TYPES" -lt 1 ]; then
+  echo "ERROR: Expected CFBundleDocumentTypes with media extensions in Info.plist" >&2
+  exit 1
+fi
 if [ ! -f "$APP/Contents/Resources/$ICON_FILE" ] && [ ! -f "$APP/Contents/Resources/$ICON_FILE.icns" ]; then
   echo "ERROR: App icon '$ICON_FILE' missing from Contents/Resources" >&2
   exit 1
 fi
-echo "    Bundle: $BUNDLE_NAME ($BUNDLE_ID) v$SHORT_VER ($BUILD_VER)"
+echo "    Bundle: $BUNDLE_NAME ($BUNDLE_ID) v$SHORT_VER (build $BUILD_VER, macOS $MIN_SYS+, $LOC_COUNT locales)"
 
 echo "==> Verifying architecture and dynamic library linkage"
 ARCHS="$(lipo -archs "$BIN")"

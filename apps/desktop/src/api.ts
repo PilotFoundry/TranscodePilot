@@ -107,6 +107,10 @@ export const api = {
     listen<ConversionGroup[]>("queue-updated", (e) => cb(e.payload)),
   onCloseBlocked: (cb: (activeCount: number) => void): Promise<UnlistenFn> =>
     listen<number>("close-blocked-converting", (e) => cb(e.payload)),
+  onMenuAddFiles: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("menu-add-files", () => cb()),
+  onMenuClearFinished: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("menu-clear-finished", () => cb()),
   onNativeDrop: (
     onEnter: () => void,
     onLeave: () => void,

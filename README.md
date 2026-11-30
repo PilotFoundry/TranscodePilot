@@ -14,6 +14,8 @@ The `v0.1.0` Swift preview remains available on `main` and under
 
 [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md)
 
+![TranscodePilot v0.2 desktop workbench](docs/images/dark-valid.png)
+
 ## Supported conversions & tools
 
 - **Video**: MP4 (H.264), HEVC (H.265 `hvc1`), WebM (VP9 + Opus), MKV, Apple ProRes 422 — probes Apple VideoToolbox/AudioToolbox hardware encoders and automatically falls back to software encoding if unavailable.
