@@ -1,0 +1,877 @@
+use crate::error::{CoreError, Result};
+use crate::history::{HistoryRecord, HistoryStore};
+use crate::hw::{HwCapabilities, ToolPaths};
+use crate::image_pdf::{
+    convert_image, images_to_pdf, merge_pdfs, pdf_to_images, video_to_animated_webp_pure_rust,
+};
+use crate::job::{
+    ConversionGroup, GroupOptions, ItemOverrides, JobStatus, OutputDestination, ProgressEvent,
+    QueueItem,
+};
+use crate::media::probe_media;
+use crate::planner::{build_ffmpeg_plan, build_stitch_plan, resolve_output_path};
+use crate::preset::{Preset, PresetKind, PresetRegistry};
+use crate::runner::run_ffmpeg_plan;
+use chrono::Utc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
+
+pub struct ConversionQueueManager {
+    tools: ToolPaths,
+    hw: HwCapabilities,
+    registry: Arc<RwLock<PresetRegistry>>,
+    groups: Arc<RwLock<Vec<ConversionGroup>>>,
+    history: Arc<HistoryStore>,
+    max_concurrency: Arc<RwLock<usize>>,
+    active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    events_tx: broadcast::Sender<ProgressEvent>,
+}
+
+impl ConversionQueueManager {
+    pub fn new(
+        tools: ToolPaths,
+        hw: HwCapabilities,
+        registry: PresetRegistry,
+        history: HistoryStore,
+        max_concurrency: usize,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(512);
+        Self {
+            tools,
+            hw,
+            registry: Arc::new(RwLock::new(registry)),
+            groups: Arc::new(RwLock::new(Vec::new())),
+            history: Arc::new(history),
+            max_concurrency: Arc::new(RwLock::new(max_concurrency.clamp(1, 16))),
+            active_tokens: Arc::new(Mutex::new(HashMap::new())),
+            events_tx,
+        }
+    }
+
+    pub fn tools(&self) -> &ToolPaths {
+        &self.tools
+    }
+
+    pub fn hw(&self) -> &HwCapabilities {
+        &self.hw
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ProgressEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn set_max_concurrency(&self, n: usize) {
+        *self.max_concurrency.write().await = n.clamp(1, 16);
+    }
+
+    pub async fn max_concurrency(&self) -> usize {
+        *self.max_concurrency.read().await
+    }
+
+    pub async fn list_presets(&self) -> Vec<Preset> {
+        self.registry.read().await.list().to_vec()
+    }
+
+    pub async fn upsert_custom_preset(&self, preset: Preset) -> Result<()> {
+        self.registry.write().await.upsert_custom(preset)
+    }
+
+    pub async fn delete_custom_preset(&self, id: &str) -> Result<bool> {
+        self.registry.write().await.delete_custom(id)
+    }
+
+    pub async fn list_groups(&self) -> Vec<ConversionGroup> {
+        self.groups.read().await.clone()
+    }
+
+    pub fn history(&self) -> &HistoryStore {
+        &self.history
+    }
+
+    /// Add files to queue; if `target_group_id` is None, automatically groups by `MediaKind`.
+    pub async fn add_files(
+        &self,
+        paths: &[PathBuf],
+        target_group_id: Option<&str>,
+        create_new_group: bool,
+    ) -> Result<Vec<ConversionGroup>> {
+        let mut probed = Vec::new();
+        for p in paths {
+            let tools = self.tools.clone();
+            let path_c = p.clone();
+            let info = tokio::task::spawn_blocking(move || probe_media(&tools, &path_c))
+                .await
+                .map_err(|e| CoreError::ProbeFailed {
+                    path: p.display().to_string(),
+                    detail: e.to_string(),
+                })??;
+            probed.push(info);
+        }
+
+        let mut groups = self.groups.write().await;
+
+        if let Some(gid) = target_group_id {
+            if let Some(g) = groups.iter_mut().find(|g| g.id == gid) {
+                for info in probed {
+                    g.items.push(new_queue_item(info));
+                }
+                return Ok(groups.clone());
+            }
+        }
+
+        if create_new_group && !probed.is_empty() {
+            let kind = probed[0].kind;
+            let gid = uuid::Uuid::new_v4().to_string();
+            let items = probed.into_iter().map(new_queue_item).collect();
+            groups.push(ConversionGroup {
+                id: gid,
+                name: format!("{} Group", kind.default_group_title()),
+                kind,
+                preset_id: kind.default_preset_id().into(),
+                options: GroupOptions::default(),
+                items,
+            });
+            return Ok(groups.clone());
+        }
+
+        for info in probed {
+            let kind = info.kind;
+            if let Some(existing) = groups.iter_mut().find(|g| g.kind == kind) {
+                existing.items.push(new_queue_item(info));
+            } else {
+                groups.push(ConversionGroup {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: kind.default_group_title().into(),
+                    kind,
+                    preset_id: kind.default_preset_id().into(),
+                    options: GroupOptions::default(),
+                    items: vec![new_queue_item(info)],
+                });
+            }
+        }
+
+        Ok(groups.clone())
+    }
+
+    pub async fn update_group(
+        &self,
+        group_id: &str,
+        name: Option<String>,
+        preset_id: Option<String>,
+        options: Option<GroupOptions>,
+    ) -> Result<ConversionGroup> {
+        if let Some(ref pid) = preset_id {
+            self.registry.read().await.get(pid)?;
+        }
+        let mut groups = self.groups.write().await;
+        let g = groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+            .ok_or_else(|| CoreError::InvalidConfig(format!("group not found: {group_id}")))?;
+        if let Some(n) = name {
+            g.name = n;
+        }
+        if let Some(p) = preset_id {
+            g.preset_id = p;
+        }
+        if let Some(o) = options {
+            g.options = o;
+        }
+        Ok(g.clone())
+    }
+
+    pub async fn update_item_overrides(
+        &self,
+        group_id: &str,
+        item_id: &str,
+        overrides: ItemOverrides,
+    ) -> Result<QueueItem> {
+        let mut groups = self.groups.write().await;
+        let g = groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+            .ok_or_else(|| CoreError::InvalidConfig(format!("group not found: {group_id}")))?;
+        let item = g
+            .items
+            .iter_mut()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| CoreError::InvalidConfig(format!("item not found: {item_id}")))?;
+        item.overrides = overrides;
+        Ok(item.clone())
+    }
+
+    pub async fn remove_item(&self, group_id: &str, item_id: &str) -> Result<Vec<ConversionGroup>> {
+        self.cancel_item(item_id).await;
+        let mut groups = self.groups.write().await;
+        if let Some(g) = groups.iter_mut().find(|g| g.id == group_id) {
+            g.items.retain(|i| i.id != item_id);
+        }
+        groups.retain(|g| !g.items.is_empty());
+        Ok(groups.clone())
+    }
+
+    pub async fn remove_group(&self, group_id: &str) -> Result<Vec<ConversionGroup>> {
+        let item_ids: Vec<String> = {
+            let groups = self.groups.read().await;
+            groups
+                .iter()
+                .find(|g| g.id == group_id)
+                .map(|g| g.items.iter().map(|i| i.id.clone()).collect())
+                .unwrap_or_default()
+        };
+        for iid in item_ids {
+            self.cancel_item(&iid).await;
+        }
+        let mut groups = self.groups.write().await;
+        groups.retain(|g| g.id != group_id);
+        Ok(groups.clone())
+    }
+
+    pub async fn clear_finished(&self) -> Vec<ConversionGroup> {
+        let mut groups = self.groups.write().await;
+        for g in groups.iter_mut() {
+            g.items.retain(|i| i.status != JobStatus::Completed);
+        }
+        groups.retain(|g| !g.items.is_empty());
+        groups.clone()
+    }
+
+    pub async fn cancel_item(&self, item_id: &str) -> bool {
+        let tokens = self.active_tokens.lock().await;
+        if let Some(tok) = tokens.get(item_id) {
+            tok.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn cancel_all(&self) {
+        let tokens = self.active_tokens.lock().await;
+        for tok in tokens.values() {
+            tok.cancel();
+        }
+    }
+
+    /// Start converting all pending/failed/cancelled items across all groups (or a specific group).
+    pub async fn run_queue(&self, only_group_id: Option<&str>) -> Result<Vec<ConversionGroup>> {
+        let concurrency = *self.max_concurrency.read().await;
+        let sem = Arc::new(Semaphore::new(concurrency));
+
+        let snapshot: Vec<ConversionGroup> = {
+            let groups = self.groups.read().await;
+            groups
+                .iter()
+                .filter(|g| only_group_id.is_none_or(|id| g.id == id))
+                .cloned()
+                .collect()
+        };
+
+        let mut handles = Vec::new();
+
+        for group in snapshot {
+            let preset = self.registry.read().await.get(&group.preset_id)?.clone();
+
+            let is_group_merge = (group.options.stitch && group.items.len() >= 2)
+                || (preset.kind == PresetKind::PdfMerge && group.items.len() >= 2);
+
+            if is_group_merge {
+                let sem_c = sem.clone();
+                let ctx = self.task_ctx();
+                let preset_c = preset.clone();
+                let group_c = group.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem_c.acquire_owned().await.ok();
+                    ctx.run_stitched_group(group_c, preset_c).await;
+                }));
+                continue;
+            }
+
+            for item in group.items {
+                if item.status == JobStatus::Completed || item.status == JobStatus::Running {
+                    continue;
+                }
+                let sem_c = sem.clone();
+                let ctx = self.task_ctx();
+                let preset_c = preset.clone();
+                let group_id = group.id.clone();
+                let opts = group.options.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem_c.acquire_owned().await.ok();
+                    ctx.run_single_item(group_id, item, preset_c, opts).await;
+                }));
+            }
+        }
+
+        for h in handles {
+            let _ = h.await;
+        }
+
+        Ok(self.groups.read().await.clone())
+    }
+
+    fn task_ctx(&self) -> TaskCtx {
+        TaskCtx {
+            tools: self.tools.clone(),
+            hw: self.hw.clone(),
+            groups: self.groups.clone(),
+            history: self.history.clone(),
+            active_tokens: self.active_tokens.clone(),
+            events_tx: self.events_tx.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TaskCtx {
+    tools: ToolPaths,
+    hw: HwCapabilities,
+    groups: Arc<RwLock<Vec<ConversionGroup>>>,
+    history: Arc<HistoryStore>,
+    active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    events_tx: broadcast::Sender<ProgressEvent>,
+}
+
+impl TaskCtx {
+    async fn update_item_state(&self, ev: ProgressEvent) {
+        {
+            let mut groups = self.groups.write().await;
+            if let Some(g) = groups.iter_mut().find(|g| g.id == ev.group_id) {
+                if let Some(it) = g.items.iter_mut().find(|i| i.id == ev.item_id) {
+                    it.status = ev.status;
+                    it.progress = ev.percent;
+                    it.speed = ev.speed.clone();
+                    it.eta_secs = ev.eta_secs;
+                    if !ev.output_paths.is_empty() {
+                        it.output_paths = ev.output_paths.clone();
+                    }
+                    it.used_hw_accel = ev.used_hw_accel;
+                    if ev.status == JobStatus::Failed || ev.status == JobStatus::Cancelled {
+                        it.error = ev.message.clone();
+                    } else if ev.status == JobStatus::Running {
+                        it.error = None;
+                    }
+                }
+            }
+        }
+        let _ = self.events_tx.send(ev);
+    }
+
+    async fn run_single_item(
+        &self,
+        group_id: String,
+        item: QueueItem,
+        preset: Preset,
+        opts: GroupOptions,
+    ) {
+        let token = CancellationToken::new();
+        {
+            self.active_tokens
+                .lock()
+                .await
+                .insert(item.id.clone(), token.clone());
+        }
+
+        self.update_item_state(ProgressEvent {
+            group_id: group_id.clone(),
+            item_id: item.id.clone(),
+            status: JobStatus::Running,
+            percent: 0.0,
+            speed: None,
+            eta_secs: None,
+            output_paths: Vec::new(),
+            used_hw_accel: false,
+            message: None,
+        })
+        .await;
+
+        let result: Result<(Vec<PathBuf>, bool)> = match preset.kind {
+            PresetKind::Image => {
+                let output = resolve_output_path(
+                    &item.media.path,
+                    &preset,
+                    &opts.destination,
+                    opts.overwrite,
+                    None,
+                );
+                let t = self.tools.clone();
+                let inp = item.media.path.clone();
+                let out_c = output.clone();
+                let fmt = preset.container.clone();
+                let opts_c = opts.clone();
+                let ov = item.overrides.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    convert_image(&t, &inp, &out_c, &fmt, &opts_c, &ov)
+                })
+                .await
+                .map_err(|e| CoreError::Image(e.to_string()));
+                match res {
+                    Ok(Ok(())) => Ok((vec![output], false)),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(e),
+                }
+            }
+            PresetKind::PdfFromImages => {
+                let output = resolve_output_path(
+                    &item.media.path,
+                    &preset,
+                    &opts.destination,
+                    opts.overwrite,
+                    None,
+                );
+                let t = self.tools.clone();
+                let inp = vec![item.media.path.clone()];
+                let out_c = output.clone();
+                let opts_c = opts.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || images_to_pdf(&t, &inp, &out_c, &opts_c))
+                        .await
+                        .map_err(|e| CoreError::Pdf(e.to_string()));
+                match res {
+                    Ok(Ok(())) => Ok((vec![output], false)),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(e),
+                }
+            }
+            PresetKind::PdfMerge => {
+                let output = resolve_output_path(
+                    &item.media.path,
+                    &preset,
+                    &opts.destination,
+                    opts.overwrite,
+                    Some("merged"),
+                );
+                let inp = vec![item.media.path.clone()];
+                let out_c = output.clone();
+                let res = tokio::task::spawn_blocking(move || merge_pdfs(&inp, &out_c))
+                    .await
+                    .map_err(|e| CoreError::Pdf(e.to_string()));
+                match res {
+                    Ok(Ok(())) => Ok((vec![output], false)),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(e),
+                }
+            }
+            PresetKind::PdfToImages => {
+                let out_dir = match &opts.destination {
+                    OutputDestination::SameAsSource => item
+                        .media
+                        .path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from(".")),
+                    OutputDestination::Directory(d) => d.clone(),
+                };
+                let t = self.tools.clone();
+                let inp = item.media.path.clone();
+                let fmt = preset.container.clone();
+                let dpi = opts.pdf_dpi;
+                let q = opts.quality;
+                let res = tokio::task::spawn_blocking(move || {
+                    pdf_to_images(&t, &inp, &out_dir, &fmt, dpi, q)
+                })
+                .await
+                .map_err(|e| CoreError::Pdf(e.to_string()));
+                match res {
+                    Ok(Ok(paths)) => Ok((paths, false)),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(e),
+                }
+            }
+            PresetKind::Animation
+                if preset.video_codec.as_deref() == Some("webp_anim") && !self.hw.libwebp_anim =>
+            {
+                let output = resolve_output_path(
+                    &item.media.path,
+                    &preset,
+                    &opts.destination,
+                    opts.overwrite,
+                    None,
+                );
+                let t = self.tools.clone();
+                let inp = item.media.path.clone();
+                let out_c = output.clone();
+                let opts_c = opts.clone();
+                let ov = item.overrides.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    video_to_animated_webp_pure_rust(&t, &inp, &out_c, &opts_c, &ov)
+                })
+                .await
+                .map_err(|e| CoreError::Image(e.to_string()));
+                match res {
+                    Ok(Ok(())) => Ok((vec![output], false)),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(e),
+                }
+            }
+            _ => {
+                let output = resolve_output_path(
+                    &item.media.path,
+                    &preset,
+                    &opts.destination,
+                    opts.overwrite,
+                    None,
+                );
+                match build_ffmpeg_plan(
+                    &item.media,
+                    &output,
+                    &preset,
+                    &opts,
+                    &item.overrides,
+                    &self.hw,
+                ) {
+                    Ok(plan) => {
+                        let gid = group_id.clone();
+                        let iid = item.id.clone();
+                        let tx = self.events_tx.clone();
+                        let groups_ref = self.groups.clone();
+                        let used_hw = plan.used_hw_accel;
+                        let run_res = run_ffmpeg_plan(
+                            &self.tools,
+                            &plan,
+                            &output,
+                            token.clone(),
+                            |sample| {
+                                let ev = ProgressEvent {
+                                    group_id: gid.clone(),
+                                    item_id: iid.clone(),
+                                    status: JobStatus::Running,
+                                    percent: sample.percent,
+                                    speed: sample.speed,
+                                    eta_secs: sample.eta_secs,
+                                    output_paths: Vec::new(),
+                                    used_hw_accel: used_hw,
+                                    message: None,
+                                };
+                                if let Ok(mut g_lock) = groups_ref.try_write() {
+                                    if let Some(g) = g_lock.iter_mut().find(|g| g.id == ev.group_id)
+                                    {
+                                        if let Some(it) =
+                                            g.items.iter_mut().find(|i| i.id == ev.item_id)
+                                        {
+                                            it.progress = ev.percent;
+                                            it.speed = ev.speed.clone();
+                                            it.eta_secs = ev.eta_secs;
+                                        }
+                                    }
+                                }
+                                let _ = tx.send(ev);
+                            },
+                        )
+                        .await;
+                        match run_res {
+                            Ok(outcome) => Ok((vec![output], outcome.used_hw_accel)),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+
+        self.active_tokens.lock().await.remove(&item.id);
+
+        match result {
+            Ok((outputs, used_hw)) => {
+                if opts.delete_source_after {
+                    let _ = std::fs::remove_file(&item.media.path);
+                }
+                let _ = self.history.append(&HistoryRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    inputs: vec![item.media.path.clone()],
+                    outputs: outputs.clone(),
+                    preset_id: preset.id.clone(),
+                    used_hw_accel: used_hw,
+                    success: true,
+                    error: None,
+                });
+                self.update_item_state(ProgressEvent {
+                    group_id,
+                    item_id: item.id,
+                    status: JobStatus::Completed,
+                    percent: 100.0,
+                    speed: None,
+                    eta_secs: Some(0.0),
+                    output_paths: outputs,
+                    used_hw_accel: used_hw,
+                    message: None,
+                })
+                .await;
+            }
+            Err(CoreError::Cancelled) => {
+                self.update_item_state(ProgressEvent {
+                    group_id,
+                    item_id: item.id,
+                    status: JobStatus::Cancelled,
+                    percent: 0.0,
+                    speed: None,
+                    eta_secs: None,
+                    output_paths: Vec::new(),
+                    used_hw_accel: false,
+                    message: Some("Cancelled by user".into()),
+                })
+                .await;
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = self.history.append(&HistoryRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    inputs: vec![item.media.path.clone()],
+                    outputs: Vec::new(),
+                    preset_id: preset.id.clone(),
+                    used_hw_accel: false,
+                    success: false,
+                    error: Some(msg.clone()),
+                });
+                self.update_item_state(ProgressEvent {
+                    group_id,
+                    item_id: item.id,
+                    status: JobStatus::Failed,
+                    percent: 0.0,
+                    speed: None,
+                    eta_secs: None,
+                    output_paths: Vec::new(),
+                    used_hw_accel: false,
+                    message: Some(msg),
+                })
+                .await;
+            }
+        }
+    }
+
+    async fn run_stitched_group(&self, group: ConversionGroup, preset: Preset) {
+        let token = CancellationToken::new();
+        {
+            let mut lock = self.active_tokens.lock().await;
+            for it in &group.items {
+                lock.insert(it.id.clone(), token.clone());
+            }
+        }
+        for it in &group.items {
+            self.update_item_state(ProgressEvent {
+                group_id: group.id.clone(),
+                item_id: it.id.clone(),
+                status: JobStatus::Running,
+                percent: 0.0,
+                speed: None,
+                eta_secs: None,
+                output_paths: Vec::new(),
+                used_hw_accel: false,
+                message: None,
+            })
+            .await;
+        }
+
+        let first_path = &group.items[0].media.path;
+        let output = resolve_output_path(
+            first_path,
+            &preset,
+            &group.options.destination,
+            group.options.overwrite,
+            Some("stitched"),
+        );
+
+        let inputs: Vec<PathBuf> = group.items.iter().map(|i| i.media.path.clone()).collect();
+        let infos: Vec<_> = group.items.iter().map(|i| i.media.clone()).collect();
+
+        let res: Result<(PathBuf, bool)> = match preset.kind {
+            PresetKind::PdfFromImages => {
+                let t = self.tools.clone();
+                let inp = inputs.clone();
+                let out_c = output.clone();
+                let opts = group.options.clone();
+                let r = tokio::task::spawn_blocking(move || images_to_pdf(&t, &inp, &out_c, &opts))
+                    .await
+                    .map_err(|e| CoreError::Pdf(e.to_string()));
+                match r {
+                    Ok(Ok(())) => Ok((output.clone(), false)),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(e),
+                }
+            }
+            PresetKind::PdfMerge => {
+                let inp = inputs.clone();
+                let out_c = output.clone();
+                let r = tokio::task::spawn_blocking(move || merge_pdfs(&inp, &out_c))
+                    .await
+                    .map_err(|e| CoreError::Pdf(e.to_string()));
+                match r {
+                    Ok(Ok(())) => Ok((output.clone(), false)),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(e),
+                }
+            }
+            _ => {
+                let list_file =
+                    std::env::temp_dir().join(format!("tp_concat_{}.txt", uuid::Uuid::new_v4()));
+                match build_stitch_plan(
+                    &infos,
+                    &output,
+                    &preset,
+                    &group.options,
+                    &self.hw,
+                    &list_file,
+                ) {
+                    Ok(sp) => {
+                        if let Some(content) = &sp.concat_list_content {
+                            if let Err(e) = std::fs::write(&list_file, content) {
+                                Err(CoreError::Io(e))
+                            } else {
+                                let run = run_ffmpeg_plan(
+                                    &self.tools,
+                                    &sp.plan,
+                                    &output,
+                                    token.clone(),
+                                    |sample| {
+                                        for it in &group.items {
+                                            let _ = self.events_tx.send(ProgressEvent {
+                                                group_id: group.id.clone(),
+                                                item_id: it.id.clone(),
+                                                status: JobStatus::Running,
+                                                percent: sample.percent,
+                                                speed: sample.speed.clone(),
+                                                eta_secs: sample.eta_secs,
+                                                output_paths: Vec::new(),
+                                                used_hw_accel: sp.plan.used_hw_accel,
+                                                message: None,
+                                            });
+                                        }
+                                    },
+                                )
+                                .await;
+                                let _ = std::fs::remove_file(&list_file);
+                                run.map(|o| (output.clone(), o.used_hw_accel))
+                            }
+                        } else {
+                            let run = run_ffmpeg_plan(
+                                &self.tools,
+                                &sp.plan,
+                                &output,
+                                token.clone(),
+                                |sample| {
+                                    for it in &group.items {
+                                        let _ = self.events_tx.send(ProgressEvent {
+                                            group_id: group.id.clone(),
+                                            item_id: it.id.clone(),
+                                            status: JobStatus::Running,
+                                            percent: sample.percent,
+                                            speed: sample.speed.clone(),
+                                            eta_secs: sample.eta_secs,
+                                            output_paths: Vec::new(),
+                                            used_hw_accel: sp.plan.used_hw_accel,
+                                            message: None,
+                                        });
+                                    }
+                                },
+                            )
+                            .await;
+                            run.map(|o| (output.clone(), o.used_hw_accel))
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+
+        {
+            let mut lock = self.active_tokens.lock().await;
+            for it in &group.items {
+                lock.remove(&it.id);
+            }
+        }
+
+        match res {
+            Ok((out_p, used_hw)) => {
+                let _ = self.history.append(&HistoryRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    inputs,
+                    outputs: vec![out_p.clone()],
+                    preset_id: preset.id.clone(),
+                    used_hw_accel: used_hw,
+                    success: true,
+                    error: None,
+                });
+                for it in &group.items {
+                    self.update_item_state(ProgressEvent {
+                        group_id: group.id.clone(),
+                        item_id: it.id.clone(),
+                        status: JobStatus::Completed,
+                        percent: 100.0,
+                        speed: None,
+                        eta_secs: Some(0.0),
+                        output_paths: vec![out_p.clone()],
+                        used_hw_accel: used_hw,
+                        message: None,
+                    })
+                    .await;
+                }
+            }
+            Err(CoreError::Cancelled) => {
+                for it in &group.items {
+                    self.update_item_state(ProgressEvent {
+                        group_id: group.id.clone(),
+                        item_id: it.id.clone(),
+                        status: JobStatus::Cancelled,
+                        percent: 0.0,
+                        speed: None,
+                        eta_secs: None,
+                        output_paths: Vec::new(),
+                        used_hw_accel: false,
+                        message: Some("Cancelled by user".into()),
+                    })
+                    .await;
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = self.history.append(&HistoryRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    inputs,
+                    outputs: Vec::new(),
+                    preset_id: preset.id.clone(),
+                    used_hw_accel: false,
+                    success: false,
+                    error: Some(msg.clone()),
+                });
+                for it in &group.items {
+                    self.update_item_state(ProgressEvent {
+                        group_id: group.id.clone(),
+                        item_id: it.id.clone(),
+                        status: JobStatus::Failed,
+                        percent: 0.0,
+                        speed: None,
+                        eta_secs: None,
+                        output_paths: Vec::new(),
+                        used_hw_accel: false,
+                        message: Some(msg.clone()),
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+fn new_queue_item(media: crate::media::MediaInfo) -> QueueItem {
+    QueueItem {
+        id: uuid::Uuid::new_v4().to_string(),
+        media,
+        overrides: ItemOverrides::default(),
+        status: JobStatus::Pending,
+        progress: 0.0,
+        speed: None,
+        eta_secs: None,
+        output_paths: Vec::new(),
+        used_hw_accel: false,
+        error: None,
+    }
+}

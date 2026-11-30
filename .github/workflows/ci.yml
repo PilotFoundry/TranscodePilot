@@ -16,30 +16,44 @@ jobs:
   build-and-verify:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - name: Install conversion engines
         run: brew install ffmpeg librsvg
-      - name: Show engine versions
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+      - name: Show engine and toolchain versions
         run: make doctor
-      - name: Validate shell scripts and metadata inputs
+      - name: Validate shell scripts and workflow YAML
         run: |
           for script in scripts/*; do sh -n "$script"; done
           ruby -e 'require "yaml"; YAML.load_file(".github/workflows/ci.yml"); puts "CI YAML OK"'
-      - name: Build and run checks
-        run: make check
-      - name: Build app bundle
-        run: make app
-      - name: Verify metadata and localization
-        run: make verify
-      - name: Build release configuration
-        run: make release
-      - name: Package ad-hoc preview
-        run: make package
-      - name: Upload preview package
-        uses: actions/upload-artifact@v7
-        with:
-          name: transcodepilot-preview
-          path: |
-            .build/TranscodePilot.app
-            .build/release/*.zip
-            .build/release/*.sha256
+      - name: Run Rust workspace tests (unit + real FFmpeg/librsvg/PDF/lofty E2E)
+        run: cargo test --workspace
+      - name: Audit crate licenses (zero GPL/AGPL)
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          for manifest in ["Cargo.toml", "apps/desktop/src-tauri/Cargo.toml"]:
+              data = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--manifest-path", manifest]))
+              bad = []
+              for pkg in data["packages"]:
+                  lic = (pkg.get("license") or "").upper()
+                  # Allow multi-licensed crates that include MIT or Apache-2.0
+                  if ("GPL" in lic or "AGPL" in lic) and ("MIT" not in lic and "APACHE" not in lic):
+                      bad.append((pkg["name"], pkg.get("license")))
+              if bad:
+                  print(f"Disallowed copyleft crates in {manifest}: {bad}", file=sys.stderr)
+                  sys.exit(1)
+          print("License audit OK: 0 GPL/AGPL-only crates")
+          PY
+      - name: Install and build desktop frontend
+        working-directory: apps/desktop
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Build CLI and Tauri v2 desktop binary
+        run: |
+          cargo build --workspace
+          cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml

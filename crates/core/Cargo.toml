@@ -1,0 +1,28 @@
+[package]
+name = "transcodepilot-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+which.workspace = true
+dirs.workspace = true
+chrono.workspace = true
+image.workspace = true
+image-webp.workspace = true
+lopdf.workspace = true
+lofty.workspace = true
+quick-xml.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
