@@ -1,9 +1,9 @@
 # TranscodePilot Backlog
 
-Updated: 2026-11-30 (`feat/v2-rust`, `v0.2.0-dev`).
+Updated: 2026-12-01 (`main`, `v0.2.0-dev`).
 Scope: independent PilotFoundry local-first macOS media converter (Rust core + CLI + Tauri v2 desktop app).
 
-## Completed in `v0.2.0-dev` (`feat/v2-rust`)
+## Completed in `v0.2.0-dev` (merged to `main` via PR #4)
 
 ### P0 — Core Safety, Cancellation, Packaging & Signing
 - [x] **Atomic cross-filesystem output publication (`O_CREAT | O_EXCL`):**

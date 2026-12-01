@@ -1,60 +1,61 @@
 # Contributing
 
-TranscodePilot is a local macOS SwiftUI/AppKit app by PilotFoundry. By
-participating, you agree to follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
-Use the issue forms and PR checklist; no CLA is required and contributions are
-accepted under the MIT license. See [GOVERNANCE.md](GOVERNANCE.md) for decision
-making and release authority.
+TranscodePilot is a local macOS media converter by PilotFoundry built with a
+Rust core (`crates/core`), CLI (`apps/cli`), and Tauri v2 + Bun desktop app
+(`apps/desktop`). By participating, you agree to follow
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Use the issue forms and PR checklist;
+no CLA is required and contributions are accepted under the MIT license. See
+[GOVERNANCE.md](GOVERNANCE.md) for decision making and release authority.
 
 ## Build
 
-Requires macOS 14+, Swift 6, and local FFmpeg/librsvg for conversion:
+Requires macOS (Apple Silicon verified; macOS 14.0 deployment target),
+Rust 1.88+, Bun, and local FFmpeg/librsvg for conversion:
 
 ```sh
 brew install ffmpeg librsvg
 make doctor
 make check
-make app
+make build
 ```
 
-In a restricted agent sandbox, pass `SWIFT_FLAGS=--disable-sandbox` to `make`.
-The default SwiftPM backend is used because CLT has no XCTest; regression tests are
-the `TranscodePilotChecks` executable.
+Run `make dev` for the Tauri v2 dev window, or `make app` to build and ad-hoc
+sign the local Release `TranscodePilot.app`.
 
 ## Before a change
 
-- Read `docs/CORE.md` before changing product scope.
+- Read `AGENTS.md` and `docs/CORE.md` before changing product scope.
 - Read `docs/DESIGN.md` before changing UI/visual behavior.
-- Do not add network requests, telemetry, private APIs or new system permissions.
-- Keep sources and existing output untouched; validate results before success.
-- Keep `en`, `zh-Hans`, `zh-Hant` and `ja` localization tables in sync.
-- Engine diagnostics may be English; app-owned text must be localized.
+- Do not add network requests, telemetry, private APIs, or new system permissions.
+- Preserve sources and existing outputs via `OutputReservation` (`O_CREAT | O_EXCL`);
+  never silently overwrite files.
+- Keep `en`, `zh-Hans`, `zh-Hant`, and `ja` keys in `apps/desktop/src/i18n.ts`
+  in exact parity, and keep `@tauri-apps/*` versions in `apps/desktop/package.json`
+  aligned with `apps/desktop/src-tauri/Cargo.lock` (Rust 1.88 MSRV).
+- Keep all code and crates compatible with MIT distribution (0 GPL/AGPL-only crates).
 
 ## Verify
 
 ```sh
-make check
-make app
-make verify
-make release
-make package
+make check    # cargo test --workspace + bun run build (tsc + vite)
+make app      # Release .app bundle + ad-hoc codesign
+make verify   # codesign --verify --deep --strict, Info.plist, arm64, otool -L, 4-locale i18n parity
+make package  # .build/release/TranscodePilot-<version>-arm64.zip + .sha256
 ```
-
-`make verify` checks plist metadata, MKV document registration, localization
-parity, bundle cleanliness, signature and architecture. `make package` writes a
-ZIP and SHA256 under `.build/release/`.
 
 ## Tests and fixtures
 
-- Synthetic fixtures are committed under
-  `Sources/TranscodePilotChecks/Fixtures/`.
-- Real user files and personal screenshots stay local and uncommitted.
-- Add a regression before or with a behavior change when practical.
-- Do not mark visual/accessibility acceptance from a successful build alone;
-  record the screenshot/keyboard/VoiceOver evidence required by `docs/TESTING.md`.
+- Integration and E2E suites live in `crates/core/tests/integration_tests.rs`.
+- Synthetic SVG fixtures live under `crates/core/tests/fixtures/`.
+- Real user files and personal screenshots must stay local and uncommitted.
+- Add a regression test alongside any bug fix or behavior change.
+- Do not claim visual or accessibility sign-off from a passing build alone;
+  record live screenshot/AX/keyboard verification in `docs/TESTING.md`.
 
 ## Release
 
 Follow `docs/RELEASE.md`. Do not claim signed/notarized or clean-Mac statuses
-without the corresponding credentials and evidence. Version bumps update
-`Info.plist`, `CHANGELOG.md` and the release record; tags follow `vX.Y.Z`.
+without credentials and evidence. Version bumps update `Cargo.toml`,
+`apps/desktop/package.json`, `apps/desktop/src-tauri/Cargo.toml`,
+`apps/desktop/src-tauri/tauri.conf.json`, `apps/desktop/src-tauri/Info.plist`
+(`CFBundleVersion`), `CHANGELOG.md`, and `docs/RELEASE.md`; tags follow `vX.Y.Z`.

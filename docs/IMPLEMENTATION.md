@@ -1,4 +1,55 @@
-# TranscodePilot v0.1
+# TranscodePilot Implementation Log
+
+## v0.2.0-dev — Rust Core + CLI + Tauri v2 (Current `main`, merged 2026-12-01 via PR #4)
+
+- **Architecture**: Rebuilt around a UI-independent Rust engine
+  (`crates/core`, MSRV 1.88, Cargo `resolver = "3"`), thin `clap` CLI
+  (`apps/cli`, binary `transcodepilot`), and Tauri v2 + Bun/TypeScript desktop
+  app (`apps/desktop`). External local engines (`ffmpeg`, `ffprobe`,
+  `rsvg-convert`) remain unbundled; native macOS CoreGraphics handles
+  PDF→Images and `sips` handles HEIC.
+- **P0 safety & packaging**:
+  - Atomic cross-filesystem output publication (`crates/core/src/publish.rs`):
+    `O_CREAT | O_EXCL` slot reservation + sibling `.tp-tmp-<uuid>.<ext>` +
+    non-empty check + atomic `rename()`, verified concurrently (4 same-stem
+    SVGs + Unicode HEVC) on a real mounted macOS ExFAT volume and on APFS.
+  - Engine hardening (`runner.rs`, `media.rs`, `planner.rs`, `svg.rs`,
+    `image_pdf.rs`, `tools.rs`): `-protocol_whitelist file,pipe`,
+    `-probesize 64M`, `-analyzeduration 100000000`, `-nostdin`, timeouts (60 s
+    probe, 30 s SVG, 3600 s encode), Unix process-group `SIGKILL` cleanup, and
+    startup cleanup of >24 h stale temp entries.
+  - End-to-end `CancellationToken` across Video/Audio/Image/SVG/PDF/Animated
+    WebP, atomic write-lock claiming in `ConversionQueueManager::run_queue`
+    (prevents double-run races), `CloseRequested` confirmation when active,
+    5 s bounded `cancel_all_and_wait` on exit, and incremental DOM progress
+    patching (`patchItemProgress`) so inputs keep focus during conversion.
+  - Pinned `@tauri-apps/*` 2.11 JS packages to match Rust 1.88 MSRV crates so
+    zero-flag `make app` passes; added ad-hoc `codesign --force --deep --sign -`,
+    `scripts/verify-release` (`make verify`), and `scripts/package-release`
+    (`make package`, ZIP + SHA256).
+- **P1 fidelity, UX, AX & macOS native integration**:
+  - Bitmap EXIF orientation auto-apply + 80 MP input header guard (before pixel
+    allocation) and 40 MP / 16,384 px output guard (`image_pdf.rs`).
+  - Per-item Reconvert/Retry, per-group Reconvert, Stitch progress sync, and
+    multi-page PDF output counts.
+  - Local `settings.toml` persistence (`settings.rs`), safe-copy `*_tagged`
+    default in `lofty` Metadata Editor (explicit opt-in checkbox to overwrite
+    original), shell-quoted custom FFmpeg arg parser (`split_shell_args`), and
+    localized History timestamps with live `outputs_exist` verification.
+  - WCAG 2.1 AA contrast (`>= 5.03:1` in Light and Dark), ARIA tablist/tabpanel/
+    progressbar/live-region semantics with 0 unlabeled user AX controls,
+    single-row `880×580` topbar, media-kind-specific Options/Edit modals,
+    `Info.plist` (`LSMinimumSystemVersion=14.0`, 4 localizations, 17 extensions),
+    native `File` / `Help` menus, and Finder "Open With" (`RunEvent::Opened`).
+- **Verification**: Hosted GitHub Actions `CI/build-and-verify` passed on
+  `macos-latest` (`push` Run `46439612661` & `pull_request` Run `46439933325`);
+  local `cargo test --workspace` (13/13), `make app`, `make verify`,
+  `make package`, real mounted ExFAT concurrency test, and live `agent-desktop`
+  Light/Dark multi-locale WKWebView screenshots & AX audit all passed.
+
+---
+
+# Historical Archive — TranscodePilot v0.1 (Swift, archived at tag `v0.1.0`)
 
 Goal: a local macOS window for SVG/bitmap → PNG/JPEG and MP4/MKV → MP3.
 

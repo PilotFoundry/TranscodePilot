@@ -1,6 +1,7 @@
-# Open-source readiness review — 2026-11-13
+# Open-source readiness review — 2026-12-01 (`v0.2.0-dev`)
 
-This is a candid audit of the repository as an open-source project, not a claim of
+This is a candid audit of the repository as an open-source project on `main`
+after merging the Rust core + CLI + Tauri v2 overhaul (PR #4), not a claim of
 production maturity. It complements `docs/RELEASE.md` (release engineering) and
 `docs/TODO.md` (implementation backlog).
 
@@ -8,74 +9,72 @@ production maturity. It complements `docs/RELEASE.md` (release engineering) and
 
 - Public MIT-licensed repository:
   <https://github.com/PilotFoundry/TranscodePilot>.
-- README in English plus 简体中文, 繁體中文 and 日本語 entry points, screenshots,
-  prerequisites and explicit limitations.
-- `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `SUPPORT.md`, `FAQ.md`,
-  `ROADMAP.md`, `GOVERNANCE.md`, `PRIVACY.md`, `MAINTAINERS.md` and
-  `THIRD_PARTY_NOTICES.md`.
-- GitHub issue forms, PR checklist, CODEOWNERS, Discussions and a monthly
-  Dependabot configuration for GitHub Actions.
-- Hosted CI on `macos-latest` passes checks, app build, metadata/localization
-  verification, release build and preview packaging. `main` requires the
-  `build-and-verify` status check; force pushes and deletions are disabled.
+- Clean-room Rust core (`crates/core`), CLI (`apps/cli`), and Tauri v2 + Bun
+  desktop workbench (`apps/desktop`); legacy Swift preview archived at tag
+  `v0.1.0`.
+- README in English plus 简体中文, 繁體中文, and 日本語 entry points with
+  locale-matched synthetic Retina screenshots (`docs/images/`), prerequisites,
+  and explicit limitations.
+- `AGENTS.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`,
+  `SUPPORT.md`, `FAQ.md`, `ROADMAP.md`, `GOVERNANCE.md`, `PRIVACY.md`,
+  `MAINTAINERS.md`, and `THIRD_PARTY_NOTICES.md`.
+- GitHub issue forms, PR checklist, CODEOWNERS, Discussions, and monthly
+  Dependabot configuration.
+- Hosted CI on `macos-latest` (`build-and-verify`) passes `make doctor`,
+  `cargo test --workspace` (13 integration & E2E suites), automated crate
+  license audit (0 GPL/AGPL-only crates), `bun run build`, `make app`,
+  `make verify`, and `make package`. `main` requires `build-and-verify` with
+  force pushes and deletions disabled.
 - GitHub private vulnerability reporting and vulnerability alerts are enabled.
-- `CHANGELOG.md`, release verification scripts, ZIP/SHA256 generation, release
-  notes, a `v0.1.0` pre-release on GitHub and a release acceptance record.
-- Four-language UI and localization parity gate (`102` keys × 4 tables at this
-  revision).
-- About panel with plist-derived version/build, copyright and a clickable GitHub
-  link; Help menu repository entry. The URL is configured through
-  `TPProjectURL`.
-- Synthetic, committed test fixtures; personal media and personal screenshots are
-  not committed.
+- Four-language UI and automated localization parity gate (`179` keys × 4
+  locales in `apps/desktop/src/i18n.ts`).
+- Atomic cross-filesystem `O_CREAT | O_EXCL` output publication verified on both
+  APFS and a real mounted macOS ExFAT volume (4 concurrent same-stem conversions
+  + Unicode HEVC, zero overwrites, zero leftover `.tp-tmp-*` files).
+- Native macOS `File` / `Help` menus (with GitHub Repository and FAQ links),
+  `Info.plist` localizations & 17-extension document types, Finder "Open With"
+  (`RunEvent::Opened`), WCAG 2.1 AA contrast (`>= 5.03:1`), and 0 unlabeled user
+  AX controls.
+- Synthetic, committed SVG test fixtures (`crates/core/tests/fixtures/`);
+  personal media and personal screenshots are never committed.
 
 ## Still missing or externally blocked
 
 ### Distribution and trust
 
-- The initial [v0.1.0 pre-release](https://github.com/PilotFoundry/TranscodePilot/releases/tag/v0.1.0)
-  is ad-hoc signed and not notarized. No Developer ID, DMG, automatic update feed,
-  SBOM/provenance or signed checksum attestation exists yet.
-- Intel and macOS 14 hardware are unvalidated; the support claim is narrowed to
-  locally tested Apple Silicon macOS 27.
-- FFmpeg/librsvg are external, unpinned Homebrew dependencies. Their GPL/LGPL
-  redistribution obligations are not cleared for a standalone binary; see
+- Local and preview artifacts are ad-hoc signed (`codesign --verify --deep --strict`
+  passes) and **not notarized**. No Developer ID, DMG, automatic update feed,
+  SBOM/provenance, or signed checksum attestation exists yet.
+- Intel (`x86_64`) and macOS 14 hardware remain unvalidated; testing has only
+  been performed on Apple Silicon (`arm64`) macOS.
+- FFmpeg and librsvg are external, unpinned Homebrew dependencies. Their
+  redistribution obligations are not cleared for standalone bundling; see
   `THIRD_PARTY_NOTICES.md`.
-- Engine memory/CPU rlimits remain unimplemented; timeouts, bounded probes and
-  bounded child termination are in place.
+- Engine memory/CPU OS rlimits remain unimplemented (timeouts, 64 MiB probe /
+  100 s analyze caps, `-protocol_whitelist file,pipe`, 80 MP input / 40 MP
+  output raster guards, and process-group `SIGKILL` are in place).
 
 ### CI and supply chain
 
-- The CI runner image and Homebrew engine versions are unpinned; actions are used
-  by major tag (`@v7`) rather than commit SHA. Pin these before a production
-  release and record engine checksums.
-- No automated release workflow, tag signing or release artifact attestation.
-- No SBOM, dependency-vulnerability review beyond Dependabot for GitHub Actions,
-  no actionlint/shellcheck in CI, and no benchmark/coverage gate.
+- The CI runner image and Homebrew engine versions are unpinned; workflow
+  actions use major tags (`actions/checkout@v4` currently emits a Node 20
+  deprecation notice) rather than pinned commit SHAs.
+- No automated release workflow, tag signing, or artifact provenance attestation.
+- No fuzzing or automated coverage threshold gate.
 
 ### Quality and accessibility
 
-- UI queue state-machine tests do not exist; core conversion checks are
-  executable-based because CLT has no XCTest.
-- Live VoiceOver/focus-order, physical drag/drop and TCC folder-prompt acceptance
-  remain manual. AX labels and keyboard Cmd+Return flow are verified.
-- No fuzzing, static analysis, automated coverage or real-camera HEIC/ICC corpus.
-- Real exFAT/network-volume acceptance remains manual.
-
-### Community and documentation
-
-- Full documentation is English-first; only README entry points are localized.
-- Discussions/issues/labels are enabled, but no maintainer rotation, triage
-  cadence or public release cadence has been exercised yet.
-- No hosted documentation site; docs live in the repository.
+- Live spoken VoiceOver walkthrough, physical Finder drag/drop on TCC-protected
+  Desktop/Downloads folders, and real-camera HEIC/ICC corpus remain manual gates.
+- Automated UI state-machine tests for the TypeScript frontend remain light
+  compared to the 13 Rust core integration/E2E suites.
 
 ## Recommended next steps
 
-1. Pin CI runner image, engine artifacts/checksums and action commit SHAs; add
-   actionlint/shellcheck and an SBOM/provenance step.
-2. Complete Developer ID signing/notarization before promoting the preview to a
-   stable release; do not move or force-push published tags.
-3. Complete the manual VoiceOver/focus, TCC, real-volume and clean-Mac gates.
-4. Add community triage labels/maintainer rotation and a small release cadence;
-   keep the roadmap demand-driven.
-5. Revisit full-document localization after the product scope stabilizes.
+1. Upgrade workflow actions (`actions/checkout`) and pin action commit SHAs;
+   consider adding an SBOM step.
+2. Complete Developer ID signing and Apple notarization before promoting `v0.2.0`
+   to a stable release; never move or force-push published tags.
+3. Run manual spoken VoiceOver, TCC Desktop/Downloads, and clean-Mac install
+   checks.
+4. Keep additional formats and UI enhancements demand-driven.
