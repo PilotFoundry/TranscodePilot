@@ -188,9 +188,14 @@ impl Drop for OutputReservation {
 
 /// Remove stale `tp_*` or `.tp-tmp-*` temporary entries older than `max_age` in the system temp dir.
 pub fn cleanup_stale_temp_files(max_age: Duration) -> usize {
+    cleanup_stale_temp_files_in(&std::env::temp_dir(), max_age)
+}
+
+/// Remove stale `tp_*` or `.tp-tmp-*` temporary entries older than `max_age` in `dir`.
+pub fn cleanup_stale_temp_files_in(dir: &Path, max_age: Duration) -> usize {
     let mut removed = 0;
     let now = SystemTime::now();
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     for entry in entries.flatten() {
