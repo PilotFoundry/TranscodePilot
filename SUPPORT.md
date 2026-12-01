@@ -2,25 +2,34 @@
 
 ## Requirements
 
-- macOS 14+ target; currently exercised on Apple Silicon macOS 27 only.
-- Swift 6 / Apple Command Line Tools or Xcode to build.
-- Local `ffmpeg` and `rsvg-convert` (`brew install ffmpeg librsvg`) for conversion.
+- macOS 14.0+ deployment target (currently exercised on Apple Silicon `arm64`).
+- Rust 1.88+ and Bun (for building from source).
+- Local `ffmpeg`, `ffprobe`, and `rsvg-convert` (`brew install ffmpeg librsvg`)
+  for video/audio and SVG conversion.
 
 ## Troubleshooting
 
-1. Run `make doctor` and confirm both engines are reported with versions.
-2. If an engine is missing, the bottom bar shows a readiness warning; install the
-   engine and relaunch. Install commands belong in developer help, not normal
-   product copy.
-3. “This video has no audio track” means the first audio stream is absent; MKV and
-   MP4 use the same first-audio-track policy.
-4. Destination volumes without hard-link support are rejected to preserve
-   non-overwriting publication. Choose an APFS/local volume.
-5. If a failed item is selected, use Retry, or Choose Output Folder for a
-   publication/permission failure.
+1. Run `make doctor` (or `transcodepilot doctor`) and confirm `ffmpeg`,
+   `ffprobe`, and `rsvg-convert` are detected along with VideoToolbox /
+   AudioToolbox capabilities.
+2. If FFmpeg or librsvg is installed in a non-standard directory, open **Settings
+   (`⚙`)** in the desktop topbar to configure custom binary paths (saved to
+   `~/Library/Application Support/transcodepilot/settings.toml`) and relaunch.
+3. **External ExFAT / FAT / network drives**: TranscodePilot uses atomic
+   `O_CREAT | O_EXCL` slot reservation plus a sibling `.tp-tmp-*` file and
+   `rename()`, which works on both APFS and ExFAT without needing hard links. If
+   a destination fails with disk-full or permission errors, pick another output
+   folder in Group Options or Settings.
+4. **Corrupt or unsupported SVG**: Scripts, animations, `foreignObject`, XML
+   entities / `DOCTYPE`, linked external `href`, external CSS (`@import`,
+   `@font-face`, non-`#` `url(...)`), and missing dimensions/viewBox are rejected
+   intentionally by the static SVG safety policy.
+5. **Failed or cancelled items**: Use per-item **Retry** / **Reconvert** or
+   **Reconvert Group** to run again without overwriting prior outputs (`-1`, `-2`, …).
 
 ## Known limitations
 
-No Intel/macOS 14 hardware validation, clean-Mac test, notarization or hosted
-support. See `docs/RELEASE.md` for the exact external blockers and
-`CHANGELOG.md` for the preview scope.
+No Intel (`x86_64`) or macOS 14 hardware validation, clean-Mac install test,
+Developer ID notarization, or hosted support is available yet. See
+`docs/RELEASE.md` for external blockers and `CHANGELOG.md` for current preview
+scope.

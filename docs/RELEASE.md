@@ -1,6 +1,6 @@
 # Release Engineering
 
-## Current artifact (`v0.2.0-dev` on `feat/v2-rust`)
+## Current artifact (`v0.2.0-dev` on `main`)
 
 `TranscodePilot 0.2.0-dev` (build `2`) is an Apple Silicon (`arm64`) local
 development preview built with Rust + Tauri v2 + Bun, ad-hoc signed and **not
@@ -30,8 +30,8 @@ metadata (`CFBundleLocalizations`, `CFBundleDocumentTypes`, `LSMinimumSystemVers
 - `CFBundleShortVersionString` tracks the semantic version (`tauri.conf.json` /
   `Cargo.toml`); `CFBundleVersion` (`apps/desktop/src-tauri/Info.plist`) is a
   monotonically increasing integer build number.
-- `main` remains on the `v0.1.0` Swift preview until `feat/v2-rust` is reviewed
-  and merged for `v0.2.0`.
+- `v0.2.0-dev` is merged onto `main` (PR #4, commit `7d0e03b`); the legacy
+  `v0.1.0` Swift preview remains archived under tag `v0.1.0` and GitHub Releases.
 - Never move or force-push a published tag; always publish SHA-256 checksums
   alongside release ZIP archives.
 
@@ -53,13 +53,16 @@ metadata (`CFBundleLocalizations`, `CFBundleDocumentTypes`, `LSMinimumSystemVers
 | Portable FFmpeg/librsvg bundling | Redistribution & license compliance decisions deferred | Select audited builds, bundle deps, and ship notices |
 | Live VoiceOver & TCC prompts | Requires manual human VoiceOver speech & TCC confirmation | Complete manual VoiceOver/TCC pass before stable tag |
 
-## Acceptance record — 2026-11-30 (`v0.2.0-dev`, `feat/v2-rust`)
+## Acceptance record — 2026-12-01 (`v0.2.0-dev`, `main` PR #4)
 
+- Hosted GitHub Actions CI (`build-and-verify` on `macos-latest`): PASS on both
+  `push` (Run `46439612661`) and `pull_request` (Run `46439933325`).
 - `cargo test --workspace`: PASS (13 test suites, zero warnings).
 - `make app` / `make verify` / `make package`: PASS (`codesign --verify --deep --strict`,
-  `arm64`, 0 non-system dylibs, 4-locale parity, verified ZIP + SHA-256).
+  `arm64`, 0 non-system dylibs, 179 keys × 4 locales parity, verified ZIP + SHA-256).
 - Real mounted ExFAT volume: PASS (4 concurrent same-stem SVG→PNG + Unicode HEVC,
   0 overwrites, 0 `.tp-tmp-*` leftovers, unchanged source SHA-256).
-- Live macOS WKWebView & `agent-desktop` AX inspection: PASS (1140×760 & 880×580
-  screenshots, 0 unlabeled AX controls, WCAG 2.1 AA contrast, native File/Help menus).
-- Historical `v0.1.0` release record remains preserved in git history on `main` (`v0.1.0` tag).
+- Live macOS WKWebView & `agent-desktop` AX inspection: PASS (English/Chinese/Japanese
+  Light & Dark Retina captures at `1140×760` & `880×580`, 0 unlabeled user AX controls,
+  WCAG 2.1 AA contrast `>= 5.03:1`, native `File`/`Help` menus, Finder Open With).
+- Historical `v0.1.0` release record remains preserved under tag `v0.1.0`.

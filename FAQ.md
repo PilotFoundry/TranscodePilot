@@ -37,7 +37,7 @@ Intel Macs and macOS 14 hardware remain unvalidated.
 
 ## Does it work on external ExFAT drives?
 
-Yes. Starting in `v0.2.0-dev` (`feat/v2-rust`), output publication uses atomic
+Yes. Starting in `v0.2.0-dev`, output publication uses atomic
 `O_CREAT | O_EXCL` slot reservation plus a same-directory temporary file and
 `rename()` instead of hard links. Concurrent same-stem conversions and Unicode
 filenames have been verified on a real mounted macOS ExFAT volume.

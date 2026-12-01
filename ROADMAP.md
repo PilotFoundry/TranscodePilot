@@ -3,13 +3,13 @@
 The authoritative actionable backlog is [docs/TODO.md](docs/TODO.md). This roadmap
 is a short public-facing summary; it is not a promise of dates.
 
-## v0.1.0 — Swift preview (on `main`)
+## v0.1.0 — Swift preview (archived at tag `v0.1.0`)
 
 - Static SVG / bitmap → PNG/JPEG and MP4/MKV → MP3.
 - Local-only processing, source preservation, non-overwriting output, four-language
   native AppKit shell.
 
-## v0.2.0-dev — Rust core + Tauri v2 desktop & CLI (`feat/v2-rust`)
+## v0.2.0-dev — Rust core + Tauri v2 desktop & CLI (`main`)
 
 - Multi-format Rust conversion engine (`crates/core`), CLI (`transcodepilot`),
   and Tauri v2 desktop app (`apps/desktop`).

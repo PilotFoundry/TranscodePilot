@@ -1,12 +1,13 @@
 # Changelog
 
-## 0.2.0-dev — Unreleased (`feat/v2-rust`)
+## 0.2.0-dev — Unreleased (`main`, merged via PR #4)
 
 ### Architecture
 
 - Rebuilt core conversion engine in Rust (`crates/core`), paired with a CLI
   (`apps/cli`, binary `transcodepilot`) and Tauri v2 + Bun desktop app
-  (`apps/desktop`) while retaining the `v0.1.0` Swift preview on `main`.
+  (`apps/desktop`); the legacy `v0.1.0` Swift preview remains archived at tag
+  `v0.1.0`.
 - Default concurrent queue (`max_concurrency = 4`) with automatic grouping by
   media kind (Video, Audio, Image/SVG, PDF), real-time FFmpeg `-progress pipe:1`
   reporting, and process-group SIGKILL cancellation with partial-output cleanup.
