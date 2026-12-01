@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 
@@ -9,29 +11,77 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build-and-verify:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Install conversion engines
-        run: brew install ffmpeg librsvg
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-      - name: Show engine and toolchain versions
-        run: make doctor
-      - name: Validate shell scripts and workflow YAML
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
+            echo "full=true" >> "$GITHUB_OUTPUT"
+            echo "Running full build-and-verify (event=$EVENT_NAME)"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only "$BASE_SHA" HEAD)"
+          echo "Changed files:"
+          echo "$CHANGED"
+          if [ -z "$CHANGED" ]; then
+            echo "full=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NON_DOC="$(echo "$CHANGED" | grep -Ev '^(.+\.md|docs/images/.+)$' || true)"
+          if [ -z "$NON_DOC" ]; then
+            echo "full=false" >> "$GITHUB_OUTPUT"
+            echo "Docs/screenshots-only PR detected: skipping heavy native build"
+          else
+            echo "full=true" >> "$GITHUB_OUTPUT"
+            echo "Code/config changes detected: running full build-and-verify"
+          fi
+
+      - name: Validate shell scripts, workflow YAML, and README image links
         run: |
           for script in scripts/*; do sh -n "$script"; done
           ruby -e 'require "yaml"; YAML.load_file(".github/workflows/ci.yml"); puts "CI YAML OK"'
+          for md in README.md README.zh-Hans.md README.zh-Hant.md README.ja.md; do
+            for img in $(grep -oE 'docs/images/[A-Za-z0-9._-]+\.(png|svg|jpg|webp)' "$md" || true); do
+              test -f "$img" || { echo "Missing image referenced in $md: $img" >&2; exit 1; }
+            done
+          done
+          echo "README image links OK"
+
+      - name: Install conversion engines
+        if: steps.changes.outputs.full == 'true'
+        run: brew install ffmpeg librsvg
+
+      - name: Setup Rust toolchain
+        if: steps.changes.outputs.full == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Bun
+        if: steps.changes.outputs.full == 'true'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Show engine and toolchain versions
+        if: steps.changes.outputs.full == 'true'
+        run: make doctor
+
       - name: Run Rust workspace tests (unit + real FFmpeg/librsvg/PDF/lofty E2E)
+        if: steps.changes.outputs.full == 'true'
         run: cargo test --workspace
+
       - name: Audit crate licenses (zero GPL/AGPL)
+        if: steps.changes.outputs.full == 'true'
         run: |
           python3 - <<'PY'
           import json, subprocess, sys
@@ -48,12 +98,16 @@ jobs:
                   sys.exit(1)
           print("License audit OK: 0 GPL/AGPL-only crates")
           PY
+
       - name: Install and build desktop frontend
+        if: steps.changes.outputs.full == 'true'
         working-directory: apps/desktop
         run: |
           bun install --frozen-lockfile
           bun run build
+
       - name: Build CLI, signed .app bundle, and verify release integrity
+        if: steps.changes.outputs.full == 'true'
         run: |
           cargo build --workspace
           make app
