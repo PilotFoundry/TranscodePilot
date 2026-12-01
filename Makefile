@@ -1,24 +1,37 @@
-SWIFT ?= swift
-SWIFT_FLAGS ?=
+CARGO ?= cargo
+BUN ?= bun
+APP_BUNDLE ?= apps/desktop/src-tauri/target/release/bundle/macos/TranscodePilot.app
+APP_IDENTIFIER ?= io.github.PilotFoundry.TranscodePilot
 
-.PHONY: build check app run release package verify doctor icon clean
-build:
-	$(SWIFT) build $(SWIFT_FLAGS)
-check:
-	$(SWIFT) run $(SWIFT_FLAGS) TranscodePilotChecks
-app:
-	SWIFT="$(SWIFT)" SWIFT_FLAGS="$(SWIFT_FLAGS)" ./scripts/build-app
-run: app
-	open .build/TranscodePilot.app
-release:
-	SWIFT="$(SWIFT)" SWIFT_FLAGS="$(SWIFT_FLAGS)" BUILD_CONFIG=release ./scripts/build-app
-package: release
-	./scripts/package-release
-verify:
-	./scripts/verify-release .build/TranscodePilot.app
+.PHONY: doctor icon check build dev app verify package clean
+
 doctor:
 	./scripts/doctor
+
 icon:
 	./scripts/build-icon
+
+check:
+	$(CARGO) test --workspace
+	cd apps/desktop && $(BUN) run build
+
+build:
+	$(CARGO) build --workspace
+	cd apps/desktop && $(BUN) run build
+	$(CARGO) build --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+dev:
+	cd apps/desktop && $(BUN) run tauri dev
+
+app: icon
+	cd apps/desktop && $(BUN) run tauri build --bundles app
+	codesign --force --deep --sign - --identifier $(APP_IDENTIFIER) "$(APP_BUNDLE)"
+
+verify:
+	./scripts/verify-release "$(APP_BUNDLE)"
+
+package:
+	./scripts/package-release "$(APP_BUNDLE)"
+
 clean:
-	rm -rf .build
+	rm -rf target apps/desktop/dist apps/desktop/src-tauri/target .build

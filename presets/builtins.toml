@@ -1,0 +1,213 @@
+# Built-in conversion presets for TranscodePilot
+
+# === Video ===
+
+[[presets]]
+id = "mp4-h264"
+name = "MP4 (H.264)"
+description = "Universal H.264 video with AAC audio and web faststart"
+kind = "video"
+extension = "mp4"
+container = "mp4"
+video_codec = "h264"
+audio_codec = "aac"
+faststart = true
+compatible_inputs = ["video"]
+
+[[presets]]
+id = "mp4-hevc"
+name = "HEVC (H.265)"
+description = "High-efficiency H.265 video with hvc1 tag for Apple devices"
+kind = "video"
+extension = "mp4"
+container = "mp4"
+video_codec = "hevc"
+video_tag = "hvc1"
+audio_codec = "aac"
+faststart = true
+compatible_inputs = ["video"]
+
+[[presets]]
+id = "webm-vp9"
+name = "WebM (VP9)"
+description = "Open web video using VP9 and Opus audio"
+kind = "video"
+extension = "webm"
+container = "webm"
+video_codec = "vp9"
+audio_codec = "opus"
+faststart = false
+compatible_inputs = ["video"]
+
+[[presets]]
+id = "mkv-h264"
+name = "MKV (Matroska)"
+description = "Flexible Matroska container with H.264 video and subtitle support"
+kind = "video"
+extension = "mkv"
+container = "matroska"
+video_codec = "h264"
+audio_codec = "aac"
+faststart = false
+compatible_inputs = ["video"]
+
+[[presets]]
+id = "mov-prores"
+name = "Apple ProRes 422"
+description = "Editing mezzanine ProRes 422 MOV with uncompressed PCM audio"
+kind = "video"
+extension = "mov"
+container = "mov"
+video_codec = "prores"
+audio_codec = "pcm_s16le"
+faststart = false
+compatible_inputs = ["video"]
+
+# === Animation ===
+
+[[presets]]
+id = "anim-gif"
+name = "Animated GIF"
+description = "High-quality palette-optimized animated GIF from video"
+kind = "animation"
+extension = "gif"
+container = "gif"
+video_codec = "gif"
+compatible_inputs = ["video"]
+
+[[presets]]
+id = "anim-webp"
+name = "Animated WebP"
+description = "Compact animated WebP loop from video"
+kind = "animation"
+extension = "webp"
+container = "webp"
+video_codec = "webp_anim"
+compatible_inputs = ["video"]
+
+# === Audio (also extracts audio tracks from video) ===
+
+[[presets]]
+id = "audio-mp3"
+name = "MP3 Audio"
+description = "Widely compatible MP3 audio (also extracts audio from video)"
+kind = "audio"
+extension = "mp3"
+container = "mp3"
+audio_codec = "mp3"
+compatible_inputs = ["audio", "video"]
+
+[[presets]]
+id = "audio-m4a"
+name = "M4A (AAC)"
+description = "Apple-native AAC audio in M4A container"
+kind = "audio"
+extension = "m4a"
+container = "ipod"
+audio_codec = "aac"
+compatible_inputs = ["audio", "video"]
+
+[[presets]]
+id = "audio-flac"
+name = "FLAC Lossless"
+description = "Lossless compressed FLAC audio"
+kind = "audio"
+extension = "flac"
+container = "flac"
+audio_codec = "flac"
+compatible_inputs = ["audio", "video"]
+
+[[presets]]
+id = "audio-wav"
+name = "WAV (PCM)"
+description = "Uncompressed 16-bit PCM WAV audio"
+kind = "audio"
+extension = "wav"
+container = "wav"
+audio_codec = "pcm_s16le"
+compatible_inputs = ["audio", "video"]
+
+# === Images (includes static SVG inputs) ===
+
+[[presets]]
+id = "img-png"
+name = "PNG Image"
+description = "Lossless PNG image with transparency support"
+kind = "image"
+extension = "png"
+container = "png"
+compatible_inputs = ["image"]
+
+[[presets]]
+id = "img-jpeg"
+name = "JPEG Image"
+description = "Compact JPEG photo format (transparent areas filled white)"
+kind = "image"
+extension = "jpg"
+container = "jpeg"
+compatible_inputs = ["image"]
+
+[[presets]]
+id = "img-webp"
+name = "WebP Image"
+description = "Modern WebP image format"
+kind = "image"
+extension = "webp"
+container = "webp"
+compatible_inputs = ["image"]
+
+[[presets]]
+id = "img-heic"
+name = "HEIC Image"
+description = "Apple High Efficiency Image Container (macOS native)"
+kind = "image"
+extension = "heic"
+container = "heic"
+compatible_inputs = ["image"]
+
+[[presets]]
+id = "img-avif"
+name = "AVIF Image"
+description = "Next-gen AV1 still image format"
+kind = "image"
+extension = "avif"
+container = "avif"
+compatible_inputs = ["image"]
+
+# === PDF ===
+
+[[presets]]
+id = "pdf-from-images"
+name = "PDF Document"
+description = "Convert single or stitched images into a PDF document"
+kind = "pdf_from_images"
+extension = "pdf"
+container = "pdf"
+compatible_inputs = ["image"]
+
+[[presets]]
+id = "pdf-merge"
+name = "Merge PDFs"
+description = "Combine multiple PDF documents into one file"
+kind = "pdf_merge"
+extension = "pdf"
+container = "pdf"
+compatible_inputs = ["pdf"]
+
+[[presets]]
+id = "pdf-to-png"
+name = "PDF to PNG Pages"
+description = "Render each PDF page as a high-DPI PNG image"
+kind = "pdf_to_images"
+extension = "png"
+container = "png"
+compatible_inputs = ["pdf"]
+
+[[presets]]
+id = "pdf-to-jpeg"
+name = "PDF to JPEG Pages"
+description = "Render each PDF page as a JPEG image"
+kind = "pdf_to_images"
+extension = "jpg"
+container = "jpeg"
+compatible_inputs = ["pdf"]

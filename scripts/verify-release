@@ -1,40 +1,101 @@
 #!/bin/sh
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-APP=${1:-"$ROOT/.build/TranscodePilot.app"}
-[ -d "$APP" ] || { printf 'app bundle missing: %s\n' "$APP" >&2; exit 1; }
-plutil -lint "$APP/Contents/Info.plist" >/dev/null
-BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")
-VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
-MIN_OS=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")
-[ "$BUNDLE_ID" = "io.github.PilotFoundry.TranscodePilot" ] || { printf 'unexpected bundle id: %s\n' "$BUNDLE_ID" >&2; exit 1; }
-[ -n "$VERSION" ] || { printf 'missing version\n' >&2; exit 1; }
-[ -x "$APP/Contents/MacOS/TranscodePilot" ] || { printf 'missing executable\n' >&2; exit 1; }
-[ -f "$APP/Contents/Resources/AppIcon.icns" ] || { printf 'missing AppIcon.icns\n' >&2; exit 1; }
-for lang in en zh-Hans zh-Hant ja; do
-    [ -f "$APP/Contents/Resources/$lang.lproj/Localizable.strings" ] || {
-        printf 'missing localization: %s\n' "$lang" >&2; exit 1
-    }
-done
-if find "$APP" -name '.DS_Store' -o -name '*.swp' | grep -q .; then
-    printf 'bundle contains editor/OS junk files\n' >&2; exit 1
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+APP="${1:-$ROOT/apps/desktop/src-tauri/target/release/bundle/macos/TranscodePilot.app}"
+PLIST="$APP/Contents/Info.plist"
+BIN="$APP/Contents/MacOS/transcodepilot-desktop"
+
+if [ ! -d "$APP" ]; then
+  echo "ERROR: App bundle not found at $APP (run 'make app' first)" >&2
+  exit 1
 fi
-EXTENSIONS=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:CFBundleTypeExtensions' "$APP/Contents/Info.plist")
-printf '%s\n' "$EXTENSIONS" | grep -qw mkv || { printf 'MKV document type missing\n' >&2; exit 1; }
-PYTHONPATH= python3 - "$APP" <<'PY'
-import re, sys, pathlib
-app = pathlib.Path(sys.argv[1])
-tables = {}
-for path in app.glob("Contents/Resources/*.lproj/Localizable.strings"):
-    tables[path.parent.name] = set(re.findall(r'^"((?:[^"\\]|\\.)*)"\s*=', path.read_text(), re.M))
-if len(tables) != 4:
-    raise SystemExit("expected four localization tables")
-union = set().union(*tables.values())
-for name, keys in tables.items():
-    if keys != union:
-        raise SystemExit(f"localization mismatch: {name}")
-print(f"localization OK: {len(union)} keys x {len(tables)} tables")
+if [ ! -x "$BIN" ]; then
+  echo "ERROR: Executable not found at $BIN" >&2
+  exit 1
+fi
+
+echo "==> Verifying macOS code signature"
+codesign --verify --deep --strict --verbose=2 "$APP"
+
+echo "==> Verifying Info.plist metadata"
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
+BUNDLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$PLIST")"
+SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+BUILD_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+MIN_SYS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$PLIST")"
+ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$PLIST")"
+LOC_COUNT="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleLocalizations' "$PLIST" | grep -cE '^\s+(en|zh-Hans|zh-Hant|ja)$' || true)"
+DOC_TYPES="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:CFBundleTypeExtensions' "$PLIST" | grep -c 'mkv' || true)"
+
+if [ "$BUNDLE_ID" != "io.github.PilotFoundry.TranscodePilot" ]; then
+  echo "ERROR: Unexpected CFBundleIdentifier: $BUNDLE_ID" >&2
+  exit 1
+fi
+if [ "$BUNDLE_NAME" != "TranscodePilot" ]; then
+  echo "ERROR: Unexpected CFBundleName: $BUNDLE_NAME" >&2
+  exit 1
+fi
+if [ -z "$SHORT_VER" ] || [ -z "$BUILD_VER" ]; then
+  echo "ERROR: Missing version strings in Info.plist" >&2
+  exit 1
+fi
+if [ "$LOC_COUNT" -lt 4 ]; then
+  echo "ERROR: Expected 4 CFBundleLocalizations in Info.plist, found $LOC_COUNT" >&2
+  exit 1
+fi
+if [ "$DOC_TYPES" -lt 1 ]; then
+  echo "ERROR: Expected CFBundleDocumentTypes with media extensions in Info.plist" >&2
+  exit 1
+fi
+if [ ! -f "$APP/Contents/Resources/$ICON_FILE" ] && [ ! -f "$APP/Contents/Resources/$ICON_FILE.icns" ]; then
+  echo "ERROR: App icon '$ICON_FILE' missing from Contents/Resources" >&2
+  exit 1
+fi
+echo "    Bundle: $BUNDLE_NAME ($BUNDLE_ID) v$SHORT_VER (build $BUILD_VER, macOS $MIN_SYS+, $LOC_COUNT locales)"
+
+echo "==> Verifying architecture and dynamic library linkage"
+ARCHS="$(lipo -archs "$BIN")"
+echo "    Architectures: $ARCHS"
+case " $ARCHS " in
+  *" arm64 "*) ;;
+  *)
+    echo "ERROR: Expected arm64 architecture in $BIN" >&2
+    exit 1
+    ;;
+esac
+
+BAD_LIBS="$(otool -L "$BIN" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/homebrew|/usr/local|@rpath)' || true)"
+if [ -n "$BAD_LIBS" ]; then
+  echo "ERROR: Non-system dynamic libraries linked into app binary:" >&2
+  echo "$BAD_LIBS" >&2
+  exit 1
+fi
+echo "    Dynamic linkage OK (system frameworks & libraries only)"
+
+echo "==> Verifying 4-locale i18n key parity"
+python3 - "$ROOT/apps/desktop/src/i18n.ts" <<'PY'
+import re, sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+blocks = {}
+for name in ["en", "zhHans", "zhHant", "ja"]:
+    m = re.search(rf"const {name}(?::\s*Dict)?\s*=\s*\{{(.*?)\n\}};", text, re.S)
+    if not m:
+        print(f"ERROR: Could not locate locale block '{name}'", file=sys.stderr)
+        sys.exit(1)
+    keys = set(re.findall(r"^\s*([A-Za-z0-9_]+)\s*:", m.group(1), re.M))
+    blocks[name] = keys
+
+base = blocks["en"]
+for name, keys in blocks.items():
+    missing = sorted(base - keys)
+    extra = sorted(keys - base)
+    if missing or extra:
+        print(f"ERROR: i18n key mismatch in '{name}': missing={missing}, extra={extra}", file=sys.stderr)
+        sys.exit(1)
+
+print(f"    i18n OK ({len(base)} keys across 4 locales)")
 PY
-codesign --verify --strict "$APP"
-ARCH=$(lipo -archs "$APP/Contents/MacOS/TranscodePilot")
-printf 'verified: %s %s (min macOS %s, %s, ad-hoc)\n' "$BUNDLE_ID" "$VERSION" "$MIN_OS" "$ARCH"
+
+echo "VERIFY_RELEASE_OK"

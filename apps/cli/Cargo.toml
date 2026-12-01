@@ -1,0 +1,18 @@
+[package]
+name = "transcodepilot-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "transcodepilot"
+path = "src/main.rs"
+
+[dependencies]
+transcodepilot-core.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde_json.workspace = true
