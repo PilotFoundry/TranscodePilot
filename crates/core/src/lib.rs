@@ -26,7 +26,7 @@ pub use media::{
 pub use preset::{
     split_shell_args, CustomQuality, Preset, PresetKind, PresetRegistry, QualityTier,
 };
-pub use publish::{cleanup_stale_temp_files, OutputReservation};
+pub use publish::{cleanup_stale_temp_files, cleanup_stale_temp_files_in, OutputReservation};
 pub use queue::{ConversionQueueManager, DEFAULT_MAX_CONCURRENCY};
 pub use settings::AppSettings;
 pub use svg::{render_svg_to_image, validate_svg, SvgSize};

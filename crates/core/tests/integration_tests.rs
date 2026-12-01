@@ -859,7 +859,7 @@ async fn e2e_p0_concurrent_duplicate_filenames_and_double_run_guard() {
 #[test]
 fn unit_p0_protocol_whitelist_timeout_cancellation_and_stale_cleanup() {
     use std::time::Duration;
-    use transcodepilot_core::publish::cleanup_stale_temp_files;
+    use transcodepilot_core::publish::cleanup_stale_temp_files_in;
     use transcodepilot_core::runner::{run_command_bounded, FFMPEG_INPUT_HARDENING};
 
     let tools = ToolPaths::discover(None, None).unwrap();
@@ -925,13 +925,17 @@ fn unit_p0_protocol_whitelist_timeout_cancellation_and_stale_cleanup() {
     .expect_err("cancelled PDF render must return Cancelled");
     assert!(matches!(pdf_err, transcodepilot_core::CoreError::Cancelled));
 
-    // 4. Stale temp file cleanup removes old tp_* markers
-    let marker = std::env::temp_dir().join(format!("tp_test_stale_{}", uuid::Uuid::new_v4()));
+    // 4. Stale temp file cleanup removes old tp_* markers inside an isolated temp dir
+    let stale_dir = tmp.path().join("stale_scope");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    let marker = stale_dir.join(format!("tp_test_stale_{}", uuid::Uuid::new_v4()));
+    let keep = stale_dir.join("unrelated.txt");
     std::fs::write(&marker, b"stale").unwrap();
-    assert!(marker.exists());
-    let removed = cleanup_stale_temp_files(Duration::ZERO);
-    assert!(removed >= 1);
+    std::fs::write(&keep, b"keep").unwrap();
+    let removed = cleanup_stale_temp_files_in(&stale_dir, Duration::ZERO);
+    assert_eq!(removed, 1);
     assert!(!marker.exists());
+    assert!(keep.exists());
 }
 
 fn inject_exif_orientation_6(jpeg_bytes: &[u8]) -> Vec<u8> {
