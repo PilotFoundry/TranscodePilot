@@ -30,7 +30,7 @@ chrono = { version = "0.4", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 image-webp = "0.2.4"
 lopdf = "0.36"
-lofty = "0.22"
+lofty = "0.24"
 quick-xml = "0.42"
 libc = "0.2"
 clap = { version = "4", features = ["derive"] }
